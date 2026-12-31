@@ -14,7 +14,7 @@ Nape ProとM5Stackを組み合わせたケース試作機です。
 |---|---|
 | <img src="docs/images/tuning-screen.jpg" width="340" alt="キーマップとレイヤーを表示したTUNING MODEの実機画面"> | <img src="docs/images/gaming-screen.jpg" width="340" alt="ゲームとGLASS2の操作ガイドを表示した実機画面"> |
 
-[本体・ケース・画面の写真を見る](docs/gallery.md) / [Web作品を読む](https://ymg-code.github.io/napetune/)
+[本体・ケース・画面の写真を見る](docs/gallery.md) / [Web作品を読む（URLをクリックしCtr+F5を押してください）](https://ymg-code.github.io/napetune/)
 
 ## 主な機能
 
