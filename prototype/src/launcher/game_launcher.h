@@ -8,7 +8,9 @@ enum class LauncherSelection
     DEMO_MODE,
     SHOWCASE,
     IZ_LOUNGE,
-    HANGAR
+    HANGAR,
+    FREE_FLIGHT,
+    ORBIT_TEST
 };
 
 void launcher_begin();

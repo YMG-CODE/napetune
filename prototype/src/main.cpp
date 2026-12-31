@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include "ete_keys.h"
 #include <M5Unified.h>
 
 #include "core2_bridge.h"
@@ -7,6 +8,7 @@
 #include "napetune_save.h"
 #include "launcher/game_launcher.h"
 #include "mecha/mecha_game.h"
+#include "mecha/free_flight.h"
 #include "modes/mode_rooms.h"
 #include "tuning/tuning_mode.h"
 
@@ -16,7 +18,9 @@ enum class GameMode
     TUNING_MODE,
     MECHA_PROTOCOL,
     IZ_LOUNGE,
-    HANGAR
+    HANGAR,
+    ORBIT_TEST,
+    FREE_FLIGHT
 };
 
 static GameMode s_gameMode = GameMode::LAUNCHER;
@@ -140,11 +144,32 @@ void loop()
         return;
     }
 
+    Ete::gaming = s_gameMode != GameMode::LAUNCHER && s_gameMode != GameMode::TUNING_MODE;
     switch (s_gameMode)
     {
         case GameMode::LAUNCHER:
         {
             const LauncherSelection choice = launcher_update();
+#if defined(NAPETUNE_BOARD_CORES3_LITE)
+            if (choice == LauncherSelection::FREE_FLIGHT)
+            {
+                if (!s_psramReady) { launcher_begin(); break; }
+                NapeTuningSnapshot state = {};
+                nape_tuning_get_snapshot(&state);
+                s_restoreLayerAfterGame = state.connected && state.runtime_valid;
+                if (s_restoreLayerAfterGame) s_layerBeforeGame = state.current_layer & 7;
+                nape_game_source_request_layer(7);
+                free_flight_begin(true);
+                s_gameMode = GameMode::FREE_FLIGHT;
+                break;
+            }
+            if (choice == LauncherSelection::ORBIT_TEST)
+            {
+                if (mecha_orbit_test_begin()) s_gameMode = GameMode::ORBIT_TEST;
+                else launcher_begin();
+                break;
+            }
+#endif
             if (choice == LauncherSelection::TUNING_MODE)
             {
                 s_gameMode = GameMode::TUNING_MODE;
@@ -228,6 +253,29 @@ void loop()
             }
             break;
 
+        case GameMode::FREE_FLIGHT:
+#if defined(NAPETUNE_BOARD_CORES3_LITE)
+            if (free_flight_update()) {
+                free_flight_end();
+                s_gameMode = GameMode::LAUNCHER;
+                if (s_restoreLayerAfterGame) {
+                    nape_game_source_request_layer(s_layerBeforeGame);
+                    s_restoreLayerAfterGame = false;
+                }
+                launcher_begin();
+            }
+#endif
+            break;
+        case GameMode::ORBIT_TEST:
+#if defined(NAPETUNE_BOARD_CORES3_LITE)
+            if (mecha_orbit_test_update())
+            {
+                s_gameMode = GameMode::LAUNCHER;
+                launcher_begin();
+            }
+#endif
+            break;
+
         case GameMode::IZ_LOUNGE:
         case GameMode::HANGAR:
             if (mode_room_update())
@@ -249,5 +297,7 @@ void loop()
     // MECHA has its own measured frame cost and does not need the launcher's
     // coarse 10 ms idle delay. Keep a one-tick yield so USB/RTOS work runs,
     // while avoiding an unconditional frame-rate penalty.
-    delay(s_gameMode == GameMode::MECHA_PROTOCOL ? 1 : 10);
+    delay(s_gameMode == GameMode::MECHA_PROTOCOL ||
+          s_gameMode == GameMode::ORBIT_TEST ||
+          s_gameMode == GameMode::FREE_FLIGHT ? 1 : 10);
 }

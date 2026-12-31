@@ -42,6 +42,15 @@ static constexpr uint16_t NAPE_DONGLE_PID = 0xD026;
 
 static constexpr uint8_t MAX_IF = 5;
 static constexpr int NAPE_INT_PIN = napetune_board::pins.usb_int;
+// BEGIN WAKE BUTTON OBSERVATION STATE
+// Read-only telemetry: never changes USB state, mappings or button timing.
+static uint8_t s_buttonObsBytes[8] = {};
+static uint16_t s_buttonObsLen = 0;
+static uint8_t s_buttonObsRaw = 0;
+static uint32_t s_buttonObsRawEdges = 0;
+static uint32_t s_buttonObsGameMask = 0, s_buttonObsGameEdges = 0;
+// END WAKE BUTTON OBSERVATION STATE
+
 static constexpr bool VERBOSE_DIAGNOSTICS = false;
 static constexpr uint32_t HEALTH_LOG_INTERVAL_MS = 30000;
 
@@ -96,6 +105,7 @@ static volatile uint8_t s_keyActions[5] = {
     NAPE_ACTION_STRAFE_RIGHT,
     NAPE_ACTION_FLARE
 };
+static volatile uint8_t s_wheelActions[2] = {NAPE_ACTION_WEAPON_NEXT, NAPE_ACTION_WEAPON_PREV};
 static volatile uint8_t s_mouseActions[2] = {
     NAPE_ACTION_FIRE,
     NAPE_ACTION_USE,
@@ -408,6 +418,26 @@ static uint32_t actionToButton(uint8_t action)
     }
 }
 
+static void updateGameButtons(uint8_t buttons);
+
+static void dispatchGameWheel(int steps)
+{
+    const uint8_t action = s_wheelActions[steps > 0 ? 0 : 1];
+    if (action == NAPE_ACTION_OFF) return;
+    const int count = min(abs(steps), 8);
+    for (int i = 0; i < count; ++i)
+    {
+        if (action == NAPE_ACTION_WEAPON_NEXT) game_input_add_nape_wheel(1);
+        else if (action == NAPE_ACTION_WEAPON_PREV) game_input_add_nape_wheel(-1);
+        else if (action == NAPE_ACTION_RUN_TOGGLE)
+        {
+            s_runToggle = !s_runToggle;
+            updateGameButtons(s_stableButtons);
+        }
+        else game_input_add_nape_pulse(actionToButton(action));
+    }
+}
+
 static bool configKeyChordActive(uint32_t now)
 {
     return s_if2ConfigKeyMask != 0 ||
@@ -426,6 +456,10 @@ static void updateGameButtons(
 
     mask |= s_auxGameButtons;
 
+    // BEGIN WAKE BUTTON OBSERVATION MASK
+    if (mask != s_buttonObsGameMask) ++s_buttonObsGameEdges;
+    s_buttonObsGameMask = mask;
+    // END WAKE BUTTON OBSERVATION MASK
     game_input_set_nape_buttons(mask);
 }
 
@@ -808,6 +842,175 @@ static void serviceTuningQuery(uint32_t now)
     }
 }
 
+// BEGIN WAKE BUTTON OBSERVATION LOGGER
+static void logWakeButtonObservation(uint32_t now)
+{
+    static uint32_t lastLogMs = 0;
+    if (now - lastLogMs < 1000 || !Serial) return;
+    char line[384];
+    const int length = snprintf(line, sizeof(line),
+        "[WAKE BTN] rx0=%u rx2=%u age0=%u len=%u rid=%u bytes=%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X raw=%02X pending=%02X stable=%02X edges=%u/%u game=%X gedges=%u map=%u/%u cfg=%u comm=%u mount=%02X arm=%u/%u rearm=%u\n",
+        (unsigned)s_rxCount[0], (unsigned)s_rxCount[2],
+        (unsigned)(s_lastRxMs[0] ? now - s_lastRxMs[0] : UINT32_MAX),
+        (unsigned)s_buttonObsLen, (unsigned)s_if0MouseReportId,
+        s_buttonObsBytes[0], s_buttonObsBytes[1], s_buttonObsBytes[2], s_buttonObsBytes[3],
+        s_buttonObsBytes[4], s_buttonObsBytes[5], s_buttonObsBytes[6], s_buttonObsBytes[7],
+        s_buttonObsRaw, s_pendingButtons, s_stableButtons,
+        (unsigned)s_buttonObsRawEdges, (unsigned)s_buttonTransitions,
+        (unsigned)s_buttonObsGameMask, (unsigned)s_buttonObsGameEdges,
+        (unsigned)s_mouseActions[0], (unsigned)s_mouseActions[1],
+        core2_config_is_active() ? 1 : 0, core2_glass2_dialogue_active() ? 1 : 0,
+        s_mountMask, s_ifArmed[0] ? 1 : 0, s_ifArmed[2] ? 1 : 0,
+        (unsigned)s_rearmFail);
+    if (length > 0 && length < (int)sizeof(line) && Serial.availableForWrite() >= length)
+    {
+        Serial.write((const uint8_t*)line, length);
+        lastLogMs = now;
+    }
+}
+// END WAKE BUTTON OBSERVATION LOGGER
+
+// BEGIN MANUAL WAKE RECOVERY DIAGNOSTIC
+static constexpr bool ENABLE_AUTOMATIC_HOST_RECOVERY = false;
+static portMUX_TYPE s_manualRecoveryMux = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t s_manualRecoveryRequest = 0;
+static volatile uint8_t s_manualRecoveryAction = 0, s_manualRecoveryStatus = 0;
+// Status: 0=idle, 1=queued, 2=input cleared, 3=host off,
+// 4=enumerating, 5=bus ready (not a button-health verdict), 6=failed.
+static uint32_t s_manualObserveUntil = 0, s_manualObserveLastMs = 0;
+
+bool nape_game_source_request_manual_recovery(uint8_t action)
+{
+    if (action < 1 || action > 2) return false;
+    portENTER_CRITICAL(&s_manualRecoveryMux);
+    const bool busy = s_manualRecoveryRequest != 0 ||
+        s_manualRecoveryStatus == 1 || s_manualRecoveryStatus == 3 ||
+        s_manualRecoveryStatus == 4;
+    if (!busy)
+    {
+        s_manualRecoveryRequest = action;
+        s_manualRecoveryAction = action;
+        s_manualRecoveryStatus = 1;
+    }
+    portEXIT_CRITICAL(&s_manualRecoveryMux);
+    return !busy;
+}
+uint8_t nape_game_source_manual_recovery_action(void) { return s_manualRecoveryAction; }
+uint8_t nape_game_source_manual_recovery_status(void) { return s_manualRecoveryStatus; }
+
+static char s_manualLogLines[4][256] = {};
+static uint16_t s_manualLogLengths[4] = {}, s_manualLogOffset = 0;
+static uint8_t s_manualLogHead = 0, s_manualLogTail = 0, s_manualLogCount = 0;
+
+static void pumpManualRecoveryLog()
+{
+    if (!Serial) { s_manualLogHead = s_manualLogTail = s_manualLogCount = 0; s_manualLogOffset = 0; return; }
+    if (!s_manualLogCount) return;
+    const int room = Serial.availableForWrite();
+    if (room <= 0) return;
+    const uint16_t remaining = s_manualLogLengths[s_manualLogHead] - s_manualLogOffset;
+    const uint16_t count = min((uint16_t)min(room, 64), remaining);
+    const size_t written = Serial.write(
+        (const uint8_t*)s_manualLogLines[s_manualLogHead] + s_manualLogOffset, count);
+    s_manualLogOffset += written;
+    if (s_manualLogOffset == s_manualLogLengths[s_manualLogHead])
+    {
+        s_manualLogHead = (s_manualLogHead + 1) % 4;
+        --s_manualLogCount;
+        s_manualLogOffset = 0;
+    }
+}
+static void logManualRecovery(const char* stage, uint32_t now)
+{
+    if (!Serial || s_manualLogCount >= 4) return;
+    char* line = s_manualLogLines[s_manualLogTail];
+    const int length = snprintf(line, 256,
+        "[MANUAL USB] %s action=%u status=%u ready=%u mount=%02X rx0=%u rx2=%u raw=%02X stable=%02X keys=%02X aux=%X armed=%u/%u reset=%s t=%u\n",
+        stage, s_manualRecoveryAction, s_manualRecoveryStatus, s_ready ? 1 : 0,
+        s_mountMask, (unsigned)s_rxCount[0], (unsigned)s_rxCount[2],
+        s_mouseButtons, s_stableButtons, s_if2ConfigKeyMask, (unsigned)s_auxGameButtons,
+        s_ifArmed[0] ? 1 : 0, s_ifArmed[2] ? 1 : 0, recoveryStateName(), (unsigned)now);
+    if (length > 0 && length < 256)
+    {
+        s_manualLogLengths[s_manualLogTail] = length;
+        s_manualLogTail = (s_manualLogTail + 1) % 4;
+        ++s_manualLogCount;
+    }
+}
+
+static void serviceManualRecovery(uint32_t now)
+{
+    uint8_t request;
+    portENTER_CRITICAL(&s_manualRecoveryMux);
+    request = s_manualRecoveryRequest;
+    s_manualRecoveryRequest = 0;
+    portEXIT_CRITICAL(&s_manualRecoveryMux);
+    if (request)
+    {
+        logManualRecovery("BEFORE", now);
+        if (s_if0RecoveryState != If0RecoveryState::IDLE)
+        {
+            s_manualRecoveryStatus = 6;
+            logManualRecovery("BUSY", now);
+            return;
+        }
+        clearNapeRuntimeState(now);
+        s_if0WasStale = false;
+        s_if0StaleStartedMs = 0;
+        s_if0SleepSuspect = false;
+        s_manualObserveUntil = now + 15000;
+        s_manualObserveLastMs = now;
+        if (request == 1)
+        {
+            s_manualRecoveryStatus = 2;
+            logManualRecovery("INPUT CLEARED", now);
+        }
+        else
+        {
+            s_lastRecoveryAttemptMs = now;
+            ++s_hostResetAttempts;
+            s_mountMaskAtResetStart = s_mountMask;
+            // Set state before deinit: unmount callbacks must not cancel it.
+            s_if0RecoveryState = If0RecoveryState::HOST_OFF_WAIT;
+            s_if0RecoveryStateSinceMs = now;
+            s_manualRecoveryStatus = 3;
+            const bool ok = tuh_deinit(0);
+            if (ok) ++s_hostDeinitOk; else ++s_hostDeinitFail;
+            if (ok) clearUsbRuntimeState();
+            else
+            {
+                s_if0RecoveryState = If0RecoveryState::COOLDOWN;
+                s_manualRecoveryStatus = 6;
+            }
+            logManualRecovery(ok ? "DEINIT OK" : "DEINIT FAIL", now);
+        }
+    }
+    if (s_manualRecoveryAction == 2 &&
+        (s_manualRecoveryStatus == 3 || s_manualRecoveryStatus == 4))
+    {
+        if (s_if0RecoveryState == If0RecoveryState::IDLE && s_ready &&
+            (s_mountMask & 0x05) == 0x05)
+        {
+            s_manualRecoveryStatus = 5;
+            logManualRecovery("BUS READY", now);
+        }
+        else if (s_if0RecoveryState == If0RecoveryState::COOLDOWN)
+        {
+            s_manualRecoveryStatus = 6;
+            logManualRecovery("FAILED", now);
+        }
+        else if (s_if0RecoveryState == If0RecoveryState::WAIT_ENUM ||
+                 s_if0RecoveryState == If0RecoveryState::WAIT_IF0)
+            s_manualRecoveryStatus = 4;
+    }
+    if ((int32_t)(s_manualObserveUntil - now) > 0 && now - s_manualObserveLastMs >= 1000)
+    {
+        s_manualObserveLastMs = now;
+        logManualRecovery("OBSERVE", now);
+    }
+}
+// END MANUAL WAKE RECOVERY DIAGNOSTIC
+
 static void napeUsbTask(void*)
 {
     Serial.println(
@@ -819,6 +1022,7 @@ static void napeUsbTask(void*)
     for (;;)
     {
         ++s_usbTaskLoops;
+        pumpManualRecoveryLog();
 
         int intLevel = digitalRead(NAPE_INT_PIN);
         if (s_lastIntLevel < 0)
@@ -849,6 +1053,7 @@ static void napeUsbTask(void*)
         );
 
         const uint32_t now = millis();
+        serviceManualRecovery(now);
 
         // VIA dynamic-keymap single-key write. NapePro treats the bulk-buffer
         // command (0x13) as a volatile edit, so use 0x05: this follows the
@@ -1019,6 +1224,9 @@ static void napeUsbTask(void*)
         // Commit a raw button change only after it remained stable
         // for a short debounce interval. No HID/config writes occur.
         serviceStableButtons(now);
+        // BEGIN WAKE BUTTON OBSERVATION CALL
+        logWakeButtonObservation(now);
+        // END WAKE BUTTON OBSERVATION CALL
 
 
         // ----------------------------------------------------
@@ -1200,7 +1408,7 @@ static void napeUsbTask(void*)
         // ----------------------------------------------------
         if (s_if0RecoveryState == If0RecoveryState::IDLE)
         {
-            if (s_if0SleepSuspect && intLevel == LOW)
+            if (ENABLE_AUTOMATIC_HOST_RECOVERY && s_if0SleepSuspect && intLevel == LOW)
             {
                 if (!s_if0WasStale)
                 {
@@ -2005,7 +2213,7 @@ void tuh_hid_report_received_cb(
     // Nape can route its two wheel directions through IF2 as configurable
     // keyboard usages. Resolve each report against the WHEEL+/WHEEL- values
     // read from the active layer, preserving direction instead of forcing
-    // every detent to +1. F8-F12 follow the game action configuration.
+    // every detent to +1. F8 (HID usage 0x41) is reserved for FLARE.
     if (instance == 2 && report && len == 9 && report[0] == 0x01)
     {
         bool wheelPlusDown = false;
@@ -2028,10 +2236,11 @@ void tuh_hid_report_received_cb(
             // Layer 7 game defaults: F6=next, F7=previous. Recognize these
             // directly even before a full Tuning sync has completed. B keeps
             // backward compatibility with the former one-way assignment.
-            if (key == 0x3F || key == 0x05 ||
-                (key != 0 && key == wheelPlusUsage)) wheelPlusDown = true;
-            if (key == 0x40 ||
-                (key != 0 && key == wheelMinusUsage)) wheelMinusDown = true;
+            if (key != 0 && (wheelPairValid ? key == wheelPlusUsage
+                                            : (key == 0x3F || key == 0x05)))
+            { wheelPlusDown = true; continue; }
+            if (key != 0 && (wheelPairValid ? key == wheelMinusUsage : key == 0x40))
+            { wheelMinusDown = true; continue; }
             if (key == 0x41) configKeyDown[4] = true;
             else if (key >= 0x42 && key <= 0x45)
                 configKeyDown[key - 0x42] = true;
@@ -2047,7 +2256,7 @@ void tuh_hid_report_received_cb(
             if (!configKeyChordActive(now))
             {
                 if (core2_config_is_active()) core2_config_nape_wheel(1);
-                else game_input_add_nape_wheel(1);
+                else dispatchGameWheel(1);
                 if (VERBOSE_DIAGNOSTICS)
                     Serial.printf("[NAPE WHEEL] IF2 key=%02X step=1\n",
                                   wheelPlusUsage);
@@ -2058,7 +2267,7 @@ void tuh_hid_report_received_cb(
             if (!configKeyChordActive(now))
             {
                 if (core2_config_is_active()) core2_config_nape_wheel(-1);
-                else game_input_add_nape_wheel(-1);
+                else dispatchGameWheel(-1);
                 if (VERBOSE_DIAGNOSTICS)
                     Serial.printf("[NAPE WHEEL] IF2 key=%02X step=-1\n",
                                   wheelMinusUsage);
@@ -2418,6 +2627,15 @@ void tuh_hid_report_received_cb(
     }
 
 
+    // BEGIN WAKE BUTTON OBSERVATION REPORT
+    if (instance == 0 && report)
+    {
+        s_buttonObsLen = len;
+        memset(s_buttonObsBytes, 0, sizeof(s_buttonObsBytes));
+        memcpy(s_buttonObsBytes, report, len < 8 ? len : 8);
+    }
+    // END WAKE BUTTON OBSERVATION REPORT
+
     ++s_totalRx;
 
     s_lastAnyRxMs =
@@ -2552,6 +2770,11 @@ void tuh_hid_report_received_cb(
 
         const uint8_t buttons =
             report[offset + 0];
+        // BEGIN WAKE BUTTON OBSERVATION RAW
+        if (buttons != s_buttonObsRaw) ++s_buttonObsRawEdges;
+        s_buttonObsRaw = buttons;
+        // END WAKE BUTTON OBSERVATION RAW
+
 
         // A real IF0 report proves that the endpoint is alive.
         // Arm the short recovery observation window from this activity.
@@ -2619,7 +2842,7 @@ void tuh_hid_report_received_cb(
         if (buttons != s_mouseButtons)
         {
             s_mouseButtons = buttons;
-            if (core2_glass2_dialogue_active())
+            if (core2_glass2_dialogue_active() && !core2_config_is_active())
             {
                 core2_glass2_nape_buttons(buttons);
                 s_pendingButtons = 0;
@@ -2681,7 +2904,7 @@ void tuh_hid_report_received_cb(
             if (!configKeyChordActive(now))
             {
                 if (core2_config_is_active()) core2_config_nape_wheel(wheel);
-                else game_input_add_nape_wheel(wheel);
+                else dispatchGameWheel(wheel);
                 if (VERBOSE_DIAGNOSTICS)
                     Serial.printf("[NAPE WHEEL] IF0 steps=%d\n", (int)wheel);
             }
@@ -2761,4 +2984,13 @@ void tuh_hid_report_sent_cb(
     uint16_t
 )
 {
+}
+
+uint8_t nape_game_source_get_wheel_action(uint8_t index)
+{
+    return index < 2 ? s_wheelActions[index] : NAPE_ACTION_OFF;
+}
+void nape_game_source_set_wheel_action(uint8_t index, uint8_t action)
+{
+    if (index < 2 && action <= NAPE_ACTION_WEAPON_PREV) s_wheelActions[index] = action;
 }

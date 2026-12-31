@@ -18,13 +18,13 @@
       "path": "src/assets/hangar_mecha_front_v7_184x132.png",
       "scope": "画像および画像を符号化したデータ",
       "license": "YMGWorks content terms v1.0",
-      "sha256": "7f603127958a0971e5755dc656e3b77d8db12b84af30d9922fd5753a9fafedf1"
+      "sha256": "2cbb871c5ae42de428eb263f252816e9bba00b6e89548ec4107495ce30923316"
     },
     {
       "path": "src/assets/hangar_mecha_rear_v7_184x132.png",
       "scope": "画像および画像を符号化したデータ",
       "license": "YMGWorks content terms v1.0",
-      "sha256": "e32b99d9088f8602705ff6e5314f9286a1bba3dc34ad268b5527fec939a8689d"
+      "sha256": "4b7a815e5c6d108c02f6c65c33a5728859fe7c5392aa7cea3d1f91d0f9230f35"
     },
     {
       "path": "src/assets/iz_comms_face_152x157.png",
@@ -92,6 +92,60 @@
       "path": "src/launcher/game_launcher.cpp",
       "scope": "作品固有の収録テキストと作品の表示表現。一般的なランチャー処理はMIT。",
       "license": "MIT software logic; YMGWorks content terms v1.0 for creative content"
+    },
+    {
+      "path": "src/core2_demo/core2_bridge.cpp",
+      "scope": "作品固有の収録台詞・物語表現、キャラクター固有の造形表現。一般的なUI・通信・描画処理はMIT。",
+      "license": "MIT software logic; YMGWorks content terms v1.0 for creative content"
+    },
+    {
+      "path": "src/core2_demo/assets/hangar_mecha_front_v7_184x132.png",
+      "scope": "画像および画像を符号化したデータ",
+      "license": "YMGWorks content terms v1.0",
+      "sha256": "7f603127958a0971e5755dc656e3b77d8db12b84af30d9922fd5753a9fafedf1"
+    },
+    {
+      "path": "src/core2_demo/assets/hangar_mecha_rear_v7_184x132.png",
+      "scope": "画像および画像を符号化したデータ",
+      "license": "YMGWorks content terms v1.0",
+      "sha256": "e32b99d9088f8602705ff6e5314f9286a1bba3dc34ad268b5527fec939a8689d"
+    },
+    {
+      "path": "src/core2_demo/dialogue/iz_lounge_dialogue.cpp",
+      "scope": "収録のイベント名、選択肢、台詞・物語テキスト。イベント処理ロジックはMIT。",
+      "license": "MIT software logic; YMGWorks content terms v1.0 for creative content"
+    },
+    {
+      "path": "src/core2_demo/launcher/game_launcher.cpp",
+      "scope": "作品固有の収録テキストと作品の表示表現。一般的なランチャー処理はMIT。",
+      "license": "MIT software logic; YMGWorks content terms v1.0 for creative content"
+    },
+    {
+      "path": "src/core2_demo/mecha/mecha_game.cpp",
+      "scope": "作品固有の台詞・物語テキスト・固有名、BOSS_PIXEL_ROWS等の画像データ、drawBossMecha/drawShipAndHud等に記述されたキャラクター・メカ固有の造形表現。一般的な描画・ゲーム処理はMIT。",
+      "license": "MIT software logic; YMGWorks content terms v1.0 for creative content"
+    },
+    {
+      "path": "src/core2_demo/modes/mode_rooms.cpp",
+      "scope": "作品固有の台詞・固有名およびキャラクター固有の造形表現。一般的なUI・状態処理はMIT。",
+      "license": "MIT software logic; YMGWorks content terms v1.0 for creative content"
+    },
+    {
+      "path": "src/mecha/free_flight.cpp",
+      "scope": "作品固有の台詞・物語テキスト・固有名、BOSS_PIXEL_ROWS等の画像データ、drawBossMecha/drawShipAndHud等に記述されたキャラクター・メカ固有の造形表現。一般的な描画・ゲーム処理はMIT。",
+      "license": "MIT software logic; YMGWorks content terms v1.0 for creative content"
+    },
+    {
+      "path": "src/assets/hangar_focus_images.h",
+      "scope": "画像および画像を符号化したデータ",
+      "license": "YMGWorks content terms v1.0",
+      "sha256": "73685af1b0a1b13c0419ea830a21e6ed145161012695ca559f68ee56593d7e2f"
+    },
+    {
+      "path": "src/assets/hangar_full_images.h",
+      "scope": "画像および画像を符号化したデータ",
+      "license": "YMGWorks content terms v1.0",
+      "sha256": "29ae509b3d0e890da7f100f44fa9090e05c86a3fcd1b0b7c5fd03dcba23cb8f1"
     }
   ]
 }

@@ -3,6 +3,7 @@
 #include <esp_heap_caps.h>
 
 #include "game_input.h"
+#include "ete_keys.h"
 #include "core2_bridge.h"
 #include "core2_input_source.h"
 
@@ -105,6 +106,16 @@ extern "C" uint32_t core2_input_source_poll(void)
         configHotspotDown = t.isPressed() && t.x >= 255 && t.y < 50;
     }
 
+    // Inside CONFIG use the visible buttons exclusively, including the header.
+    if (core2_config_is_active()) {
+        configHotspotTracking=false;
+        configHoldLatched=false;
+        menuHotspotTracking=false;
+        core2_glass2_local_buttons(0);
+        demoTouchWasDown=touchDownNow;
+        core2_config_contact(touchDownNow && M5.Touch.getDetail(0).isPressed(),touchX,touchY);
+        return finishPoll(0);
+    }
     if (configHotspotDown)
     {
         if (!configHotspotTracking)
@@ -128,30 +139,7 @@ extern "C" uint32_t core2_input_source_poll(void)
         configHoldLatched = false;
     }
 
-    if (core2_config_is_active())
-    {
-        core2_glass2_local_buttons(0);
-        demoTouchWasDown = touchDownNow;
-        static bool touchWasDown = false;
-        const bool touchDown = touchDownNow;
-        if (M5.BtnA.wasPressed())
-            core2_config_move(-1);
-        if (M5.BtnB.wasPressed())
-            core2_config_move(1);
-
-        // y>=200 is the Core2 A/B/C strip. It is handled exclusively
-        // by the button edge checks above to prevent one press from also
-        // being interpreted as a screen tap.
-        if (
-            touchDown && !touchWasDown && !configHotspotDown &&
-            touchY >= 0 && touchY < 200
-        )
-        {
-            core2_config_touch(touchX, touchY);
-        }
-        touchWasDown = touchDown;
-        return finishPoll(0);
-    }
+    if (core2_config_is_active()) return finishPoll(0);
 
     // Reserve the battery icon hotspot exclusively for opening config.
     if (configHotspotDown)
@@ -161,20 +149,20 @@ extern "C" uint32_t core2_input_source_poll(void)
         return finishPoll(0);
     }
 
-    if (!M5.BtnB.isPressed()) dialogueBHeld = false;
-    if (!M5.BtnC.isPressed()) dialogueCHeld = false;
+    if (!M5.BtnB.isPressed() && !(Ete::abcHeld & 2)) dialogueBHeld = false;
+    if (!M5.BtnC.isPressed() && !(Ete::abcHeld & 4)) dialogueCHeld = false;
 
     if (core2_glass2_dialogue_active())
     {
         // Core2 A/B/C are also touch contacts. Never turn a C touch into M1.
-        const bool cActive = M5.BtnC.isPressed() || M5.BtnC.wasPressed();
+        const bool cActive = (Ete::abcHeld & 4) || M5.BtnC.isPressed() || M5.BtnC.wasPressed();
         const bool stripActive = cActive || M5.BtnA.isPressed() || M5.BtnA.wasPressed() ||
             M5.BtnB.isPressed() || M5.BtnB.wasPressed();
         const bool nextTap = !stripActive && touchDownNow && !demoTouchWasDown &&
             touchX >= 110 && touchX < 200 && touchY >= 202 && touchY < 231;
         uint8_t localButtons = 0;
-        if (!cActive && ((!dialogueBHeld && M5.BtnB.wasPressed()) || nextTap)) localButtons |= 0x01;
-        if (!dialogueCHeld && M5.BtnC.wasPressed()) localButtons |= 0x02;
+        if (!cActive && ((!dialogueBHeld && (M5.BtnB.wasPressed() || (Ete::abcPressed & 2))) || nextTap)) localButtons |= 0x01;
+        if (!dialogueCHeld && (M5.BtnC.wasPressed() || (Ete::abcPressed & 4))) localButtons |= 0x02;
         core2_glass2_local_buttons(localButtons);
         dialogueBHeld = M5.BtnB.isPressed();
         dialogueCHeld = M5.BtnC.isPressed();
@@ -220,28 +208,26 @@ extern "C" uint32_t core2_input_source_poll(void)
         menuHotspotTracking = false;
     }
 
-    if (M5.BtnA.isPressed())
-    {
-        mask |= GAME_INPUT_RUN;
-    }
-
-    if (M5.BtnC.isPressed() && !dialogueCHeld)
-    {
-        mask |= GAME_INPUT_TURN_RIGHT;
-    }
-
-    if (M5.BtnB.isPressed() && !dialogueBHeld)
-    {
-        mask |= GAME_INPUT_FIRE;
-    }
-
-    // B also provides a short menu ENTER pulse on the press edge.
     static uint32_t enterPulseUntil = 0;
-
-    if (M5.BtnB.wasPressed() && !dialogueBHeld)
-    {
-        enterPulseUntil = millis() + 90;
+#if defined(NAPETUNE_BOARD_CORES3_LITE)
+    const bool down[] = {M5.BtnA.isPressed(), M5.BtnB.isPressed(), M5.BtnC.isPressed()};
+    const bool edge[] = {M5.BtnA.wasPressed(), M5.BtnB.wasPressed(), M5.BtnC.wasPressed()};
+    int wheel = 0;
+    for (unsigned i=0; i<3; ++i) {
+        if ((i==1 && dialogueBHeld) || (i==2 && dialogueCHeld)) continue;
+        const bool pressed = edge[i] || (Ete::abcPressed & (1u<<i));
+        if (!pressed && !down[i] && !(Ete::abcHeld & (1u<<i))) continue;
+        const auto action = Ete::Action(Ete::mapping[i]);
+        Ete::apply(action, pressed, mask, wheel);
+        if (pressed && action == Ete::Fire) enterPulseUntil = millis()+90;
     }
+    if (wheel) game_input_add_nape_wheel(wheel);
+#else
+    if (M5.BtnA.isPressed()) mask |= GAME_INPUT_RUN;
+    if (M5.BtnC.isPressed() && !dialogueCHeld) mask |= GAME_INPUT_TURN_RIGHT;
+    if (M5.BtnB.isPressed() && !dialogueBHeld) mask |= GAME_INPUT_FIRE;
+    if (M5.BtnB.wasPressed() && !dialogueBHeld) enterPulseUntil = millis()+90;
+#endif
 
     if ((int32_t)(enterPulseUntil - millis()) > 0)
     {

@@ -11,10 +11,19 @@
 namespace
 {
 constexpr uint16_t COLOR_TUNING = 0x981F;
-constexpr uint16_t COLOR_PANEL = 0x0861;
+constexpr uint16_t COLOR_PANEL = BLACK;
 constexpr int SWIPE_THRESHOLD = 55;
 
-// 0/1: GAMING/TUNING tabs, 2..5: the four Gaming cards.
+// Keep card IDs stable. The third tab follows the two flight shortcuts in storage.
+constexpr uint8_t CONFIG_TAB = 8;
+bool s_configWasOpen = false;
+LauncherSelection openHomeConfig()
+{
+    core2_config_toggle();
+    s_configWasOpen = true;
+    core2_config_render();
+    return LauncherSelection::NONE;
+}
 uint8_t s_selectedItem = 2;
 bool s_launcherDirty = true;
 uint32_t s_lastNapeNavMs = 0;
@@ -82,6 +91,11 @@ void drawGamingPage()
 
 LauncherSelection selectedGamingMode()
 {
+#if defined(NAPETUNE_BOARD_CORES3_LITE)
+    if (s_selectedItem == 6) return LauncherSelection::FREE_FLIGHT;
+    if (s_selectedItem == 7) return LauncherSelection::ORBIT_TEST;
+#endif
+    if (s_selectedItem == CONFIG_TAB) return openHomeConfig();
     if (s_selectedItem == 1) return LauncherSelection::TUNING_MODE;
     if (s_selectedItem == 0) { s_selectedItem = 2; return LauncherSelection::NONE; }
     if (s_selectedItem == 2) return LauncherSelection::MECHA_PROTOCOL;
@@ -100,11 +114,20 @@ void updateGlass2MenuDetail()
         case 1:
             core2_glass2_context("TUNING", "KEY ASSIGN", "M1：チューニングを開く");
             break;
+        case CONFIG_TAB:
+            core2_glass2_context("CONFIG", "GAME SETTINGS", "M1：ゲーム設定を開く");
+            break;
         case 2:
             core2_glass2_context("GAMING", "STORY / EXHIBITION", "展示会ストーリーを開始します");
             break;
         case 3:
             core2_glass2_context("GAMING", "DEMO / FREE FLIGHT", "全武器・高速飛行を使用できます");
+            break;
+        case 6:
+            core2_glass2_context("GAMING", "FREE FLIGHT", "自由飛行");
+            break;
+        case 7:
+            core2_glass2_context("GAMING", "ORBIT TEST", "飛行テスト");
             break;
         case 4:
             core2_glass2_context("GAMING", "HANGAR / LOADOUT", "機体装備を変更します");
@@ -117,9 +140,21 @@ void updateGlass2MenuDetail()
 
 LauncherSelection handleTap(int x, int y)
 {
+#if defined(NAPETUNE_BOARD_CORES3_LITE)
+    if (x >= 104 && x <= 207 && y >= 196 && y < 214)
+        return LauncherSelection::FREE_FLIGHT;
+    if (x >= 211 && x <= 310 && y >= 196 && y < 214)
+        return LauncherSelection::ORBIT_TEST;
+#endif
+    if (y >= 0 && y < 32 && x >= 134 && x < 250) {
+        core2_glass2_context("TERMINALIS", "KEY VISUAL / PROLOGUE",
+                             "KVとプロローグQRを表示します");
+        return LauncherSelection::SHOWCASE;
+    }
     if (y >= 32 && y <= 66)
     {
-        if (x >= 140 && x <= 252)
+        if (x >= 174 && x < 252) return openHomeConfig();
+        if (x >= 91 && x < 169)
         {
             core2_glass2_message("TUNING / KEY ASSIGN", "キー割り当てを編集");
             return LauncherSelection::TUNING_MODE;
@@ -165,18 +200,25 @@ void launcher_draw()
     M5.Display.setCursor(10, 7);
     M5.Display.print("NAPETUNE");
     M5.Display.setTextSize(1);
-    M5.Display.setTextColor(DARKGREY, BLACK);
-    M5.Display.setCursor(116, 13);
-    M5.Display.print("DUAL SYSTEM");
-    drawTab(8, 124, "GAMING", s_selectedItem == 0, CYAN, NAVY);
-    drawTab(140, 112, "TUNING >", s_selectedItem == 1,
-            COLOR_TUNING, 0x3008);
+    M5.Display.drawRect(134, 3, 116, 26, DARKGREY);
+    drawCentered("KV / QR", 192, 16, LIGHTGREY);
+    // All tabs stop before the battery hold area (x >= 255).
+    drawTab(8, 78, "GAMING", s_selectedItem == 0, CYAN, NAVY);
+    drawTab(91, 78, "TUNING", s_selectedItem == 1, COLOR_TUNING, 0x3008);
+    drawTab(174, 78, "CONFIG", s_selectedItem == CONFIG_TAB, YELLOW, 0x4200);
     drawGamingPage();
+#if defined(NAPETUNE_BOARD_CORES3_LITE)
+    M5.Display.fillRect(104,196,104,16,BLACK);
+    M5.Display.drawRect(104,196,104,16,s_selectedItem==6 ? YELLOW : CYAN);
+    drawCentered("FREE FLIGHT",156,204,CYAN);
+    M5.Display.drawRect(212, 196, 98, 16, s_selectedItem==7 ? YELLOW : CYAN);
+    drawCentered("ORBIT TEST", 261, 204, CYAN);
+#endif
     M5.Display.drawFastHLine(8, 213, 304, DARKGREY);
     M5.Display.setTextSize(1);
     M5.Display.setTextColor(WHITE, BLACK);
     M5.Display.setCursor(14, 218);
-    M5.Display.print("BALL:MOVE  M1/B:SELECT  TOUCH:OK");
+    M5.Display.print("< TUNING     M1/B:SELECT     CONFIG >");
     core2_draw_battery_indicator();
     napetune_lcd_release();
     s_lastBatteryDrawMs = millis();
@@ -202,6 +244,20 @@ LauncherSelection launcher_update()
 {
     GameInputState input = {};
     game_input_poll(&input);
+    if (core2_config_is_active()) {
+        s_configWasOpen = true;
+        core2_config_render();
+        s_launcherDirty = true;
+        s_touchTracking = false;
+        return LauncherSelection::NONE;
+    }
+    if (s_configWasOpen) {
+        s_configWasOpen = false;
+        s_touchTracking = false;
+        updateGlass2MenuDetail();
+        launcher_draw();
+        return LauncherSelection::NONE;
+    }
     bool touchDown = false;
     int touchX = s_touchLastX;
     int touchY = s_touchLastY;
@@ -235,13 +291,7 @@ LauncherSelection launcher_update()
             const int dy = s_touchLastY - s_touchStartY;
             if (abs(dx) >= SWIPE_THRESHOLD && abs(dx) > abs(dy))
             {
-                if (dx > 0)
-                {
-                    core2_glass2_context(
-                        "TERMINALIS", "KEY VISUAL / PROLOGUE",
-                        "KVとプロローグQRを表示します");
-                    return LauncherSelection::SHOWCASE;
-                }
+                if (dx > 0) return openHomeConfig();
                 core2_glass2_message(
                     "TUNING / KEY ASSIGN", "キー割り当てを編集");
                 return LauncherSelection::TUNING_MODE;
@@ -249,7 +299,7 @@ LauncherSelection launcher_update()
             else
             {
                 const LauncherSelection tapped = handleTap(s_touchLastX, s_touchLastY);
-                if (tapped != LauncherSelection::NONE) return tapped;
+                if (core2_config_is_active() || tapped != LauncherSelection::NONE) return tapped;
             }
         }
         s_ignoreTouchGesture = false;
@@ -262,7 +312,7 @@ LauncherSelection launcher_update()
     const bool ballNavigation =
         (abs((int)input.aim_x) >= 8 || abs((int)input.aim_y) >= 8 ||
          input.wheel != 0) && now - s_lastNapeNavMs >= 180;
-    if (digitalNavigation || ballNavigation)
+    if (!touchDown && !touchGestureHandled && (digitalNavigation || ballNavigation))
     {
         int dx = 0, dy = 0;
         if (digitalNavigation)
@@ -278,11 +328,14 @@ LauncherSelection launcher_update()
             dy = input.aim_y < 0 ? -1 : 1;
         else dy = input.wheel < 0 ? -1 : 1;
 
-        // Fixed spatial navigation across tabs and the 2x2 card grid.
-        static const uint8_t left[6]  = {0,0,2,2,4,4};
-        static const uint8_t right[6] = {1,1,3,3,5,5};
-        static const uint8_t up[6]    = {0,1,0,1,2,3};
-        static const uint8_t down[6]  = {2,3,4,5,4,5};
+        static const uint8_t left[]  = {0,0,2,2,4,4,6,6,1};
+        static const uint8_t right[] = {1,CONFIG_TAB,3,3,5,5,7,7,CONFIG_TAB};
+        static const uint8_t up[]    = {0,1,0,1,2,3,4,5,CONFIG_TAB};
+#if defined(NAPETUNE_BOARD_CORES3_LITE)
+        static const uint8_t down[]  = {2,3,4,5,6,7,6,7,3};
+#else
+        static const uint8_t down[]  = {2,3,4,5,4,5,6,7,3};
+#endif
         if (dx < 0) s_selectedItem = left[s_selectedItem];
         else if (dx > 0) s_selectedItem = right[s_selectedItem];
         else if (dy < 0) s_selectedItem = up[s_selectedItem];
@@ -303,7 +356,7 @@ LauncherSelection launcher_update()
         (input.pressed & (GAME_INPUT_ENTER | GAME_INPUT_FIRE | GAME_INPUT_USE)))
     {
         const LauncherSelection selected = selectedGamingMode();
-        if (selected == LauncherSelection::NONE)
+        if (selected == LauncherSelection::NONE && !core2_config_is_active())
         {
             s_launcherDirty = true;
             updateGlass2MenuDetail();

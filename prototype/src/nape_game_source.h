@@ -25,6 +25,7 @@ enum NapeGameAction : uint8_t
     NAPE_ACTION_THROTTLE_UP,
     NAPE_ACTION_THROTTLE_DOWN,
     NAPE_ACTION_FLARE,
+    NAPE_ACTION_WEAPON_PREV,
 };
 
 uint8_t nape_game_source_get_key_action(uint8_t index);
@@ -79,3 +80,11 @@ void nape_tuning_request_polling_rate(void);
 bool nape_tuning_write_key(uint8_t layer, uint8_t key, uint16_t keycode);
 bool nape_tuning_write_wheel(uint8_t layer, uint8_t slot, uint16_t keycode);
 void nape_tuning_get_snapshot(NapeTuningSnapshot* out);
+
+uint8_t nape_game_source_get_wheel_action(uint8_t index);
+void nape_game_source_set_wheel_action(uint8_t index, uint8_t action);
+
+// Manual wake recovery diagnostic: 1=input clear, 2=USB host reconnect.
+bool nape_game_source_request_manual_recovery(uint8_t action);
+uint8_t nape_game_source_manual_recovery_action(void);
+uint8_t nape_game_source_manual_recovery_status(void);

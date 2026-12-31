@@ -47,6 +47,7 @@ void game_input_poll(GameInputState* out_state);
 void game_input_set_nape_buttons(uint32_t buttons);
 void game_input_add_nape_motion(int16_t dx, int16_t dy);
 void game_input_add_nape_wheel(int8_t steps);
+void game_input_add_nape_pulse(uint32_t buttons);
 void game_input_clear_nape(void);
 
 int game_input_get_tuning(uint8_t index);
