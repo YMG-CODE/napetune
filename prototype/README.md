@@ -17,6 +17,16 @@ VSCode + PlatformIOでこのフォルダーを開いてください。既定環�
 この開発ソースには、そのリリース以降の入力・コンフィグ・GLASS2修正が含まれます。
 今後はCoreS3 Liteを主体に開発します。
 
+## CoreS3 Lite 開発版
+
+ホームに自由飛行モード「FREE FLIGHT」と「CONFIG」を追加しました。ホームを右にフリックしても設定を開けます。項目を選んで EDIT で編集し、APPLY で確定、CANCEL で取り消します。
+
+- NAPE PRO は USB ドングルの入力、BUTTONS は本体の A・B・C を設定します。
+- KEYBOARD → KEY SCAN では、対応する UART キーボードのキーを押して割り当てを選べます。対象は32入力です。キーボード側の対応ファームは別途必要です。
+- SYSTEM → PC SEND (GAMING) の初期値は OFF です。CONFIG 中も PC への送信停止を要求します。旧ファームや通信断では PC にも入力されることがあるため、スキャン前に PC NOW: MUTED を確認してください。
+
+上記はソースからビルドする開発版の機能です。既存の配布 ZIP は更新されていません。Core2 用の従来の処理は `src/core2_demo/` に分け、PlatformIO の環境ごとに選択しています。
+
 ## ライセンスと参加
 
 独自の対象コードは[MIT](LICENSE)。物語・キャラクター等は[作品素材の利用条件](CONTENT_LICENSE.md)で扱い、MIT対象外です。

@@ -1,4 +1,5 @@
 // Software logic: MIT. Embedded creative content: see CONTENT_LICENSE.md and CONTENT_MANIFEST.json.
+#include "ete_keys.h"
 #include <Arduino.h>
 #include <M5Unified.h>
 #include <SD.h>
@@ -9,6 +10,10 @@
 #include "spi_guard.h"
 #include "modes/mode_rooms.h"
 #include "progression/game_progress.h"
+#if NAPETUNE_BOARD_CORES3_LITE
+#include "assets/hangar_focus_images.h"
+#include "assets/hangar_full_images.h"
+#endif
 
 extern const uint8_t iz_sleep_bed_start[] asm("_binary_src_assets_iz_sleep_bed_132x88_png_start");
 extern const uint8_t iz_sleep_bed_end[] asm("_binary_src_assets_iz_sleep_bed_132x88_png_end");
@@ -95,23 +100,66 @@ const char* weaponLabel(uint8_t id)
     }
 }
 
+// The view selector is separate from equipment selection. Additional renderers
+// (flight, transformation, 3D) can later be dispatched from this full-view path.
+bool hangarFullView()
+{
+    return s_room->hangarFocus == 4 || s_room->hangarFocus >= 7;
+}
+
 void drawMechaPreview()
 {
     const bool rear = s_room->previewRear;
+#if NAPETUNE_BOARD_CORES3_LITE
+    if (hangarFullView())
+    {
+        M5.Display.drawPng(rear ? hangar_full_rear : hangar_full_front,
+            rear ? sizeof(hangar_full_rear) : sizeof(hangar_full_front),
+            6, 31, 308, 174);
+        M5.Display.setFont(&fonts::Font0);
+        M5.Display.setTextColor(CYAN, BLACK);
+        M5.Display.drawString(rear ? "REAR" : "FRONT", 13, 38);
+        M5.Display.setFont(&fonts::lgfxJapanGothic_16);
+        return;
+    }
+#endif
     M5.Display.fillRect(6, 64, 196, 138, BLACK);
     M5.Display.drawRect(6, 64, 196, 138, DARKCYAN);
     M5.Display.setFont(&fonts::Font0);
-    M5.Display.fillRect(11, 69, 36, 12, NAVY);
-    M5.Display.setTextColor(CYAN, NAVY);
-    M5.Display.drawString(rear ? "REAR" : "FRONT", 13, 71);
     const uint8_t* imageStart = rear ? hangar_mecha_rear_v7_start
                                      : hangar_mecha_front_v7_start;
     const uint8_t* imageEnd = rear ? hangar_mecha_rear_v7_end
                                    : hangar_mecha_front_v7_end;
+    const char* detail = "FULL";
+#if NAPETUNE_BOARD_CORES3_LITE
+    // Hovering over a category previews it without changing the loadout.
+    // Equipment rows keep the selected category; image/footer show full body.
+    const int part = s_room->hangarFocus < 4 ? s_room->hangarFocus :
+        ((s_room->hangarFocus == 5 || s_room->hangarFocus == 6) ? s_room->category : -1);
+    if (part >= 0 && part < 4)
+    {
+        static const uint8_t* const images[2][4] = {
+            {hangar_focus_0_0, hangar_focus_0_1, hangar_focus_0_2, hangar_focus_0_3},
+            {hangar_focus_1_0, hangar_focus_1_1, hangar_focus_1_2, hangar_focus_1_3}
+        };
+        static const uint32_t sizes[2][4] = {
+            {sizeof(hangar_focus_0_0), sizeof(hangar_focus_0_1), sizeof(hangar_focus_0_2), sizeof(hangar_focus_0_3)},
+            {sizeof(hangar_focus_1_0), sizeof(hangar_focus_1_1), sizeof(hangar_focus_1_2), sizeof(hangar_focus_1_3)}
+        };
+        static const char* labels[] = {"ARMS", "LEGS", "THRUSTER", "WEAPON"};
+        imageStart = images[rear ? 1 : 0][part];
+        imageEnd = imageStart + sizes[rear ? 1 : 0][part];
+        detail = labels[part];
+    }
+#endif
     // The PNG canvas already contains an aspect-ratio-preserving, centered
     // fit of the reference artwork. Draw it 1:1 so neither view is stretched.
     M5.Display.drawPng(imageStart,
         static_cast<uint32_t>(imageEnd - imageStart), 12, 67, 184, 132);
+    M5.Display.setTextColor(CYAN, NAVY);
+    M5.Display.fillRect(11, 69, 102, 10, NAVY);
+    M5.Display.setCursor(13, 70);
+    M5.Display.printf("%s / %s", rear ? "REAR" : "FRONT", detail);
     M5.Display.setFont(&fonts::lgfxJapanGothic_16);
 }
 
@@ -123,7 +171,7 @@ bool pointIn(int x, int y, int left, int top, int width, int height)
 void drawHudTile(int x, int y, int w, int h, const char* label,
                  bool selected, bool hovered)
 {
-    const uint16_t fill = selected ? NAVY : (hovered ? 0x18C3 : 0x0841);
+    const uint16_t fill = selected ? NAVY : (hovered ? 0x18C3 : BLACK);
     const uint16_t edge = hovered ? YELLOW : (selected ? CYAN : DARKCYAN);
     M5.Display.fillRect(x, y, w, h, fill);
     M5.Display.drawRect(x, y, w, h, edge);
@@ -141,20 +189,29 @@ void drawHudTile(int x, int y, int w, int h, const char* label,
 
 void drawHangar()
 {
-    static const char* tabs[] = {"腕", "脚", "推進", "武装"};
+    const bool full = hangarFullView();
+    const uint8_t shown = s_room->hangarFocus < 4 ? s_room->hangarFocus : s_room->category;
+    static const char* tabs[] = {"腕部", "脚部", "推進", "武装"};
+    drawHudTile(6, 3, 58, 26, "全身", full, s_room->hangarFocus == 8);
     for (uint8_t i = 0; i < 4; ++i)
     {
-        const int x = 6 + 78 * i;
-        drawHudTile(x, 34, 74, 26, tabs[i], s_room->category == i,
+        const int x = 68 + 62 * i;
+        drawHudTile(x, 3, 58, 26, tabs[i], !full && shown == i,
                     s_room->hangarFocus == i);
     }
     drawMechaPreview();
-    M5.Display.fillRect(206, 64, 108, 138, 0x0841);
+    static const char* en[] = {"ARMS", "LEGS", "THRUSTER", "WEAPON"};
+    const char* context = full ? (s_room->previewRear ? "FULL / REAR" : "FULL / FRONT") : en[shown];
+    core2_glass2_context("HANGAR", context,
+        full ? "全身：前後切替\n画像タップも切替" :
+               "M1：装備を選択\n全身：全体表示");
+    if (!full) {
+    M5.Display.fillRect(206, 64, 108, 138, BLACK);
     M5.Display.drawRect(206, 64, 108, 138, DARKCYAN);
     M5.Display.setFont(&fonts::Font0);
-    M5.Display.setTextColor(CYAN, 0x0841);
-    M5.Display.drawString(s_room->category == 3 ? "WEAPON" : "FRAME", 213, 70);
-    if (s_room->category == 3)
+    M5.Display.setTextColor(CYAN, BLACK);
+    M5.Display.drawString(shown == 3 ? "WEAPON" : "FRAME", 213, 70);
+    if (shown == 3)
     {
         for (uint8_t slot = 0; slot < 2; ++slot)
         {
@@ -164,35 +221,36 @@ void drawHangar()
                 s_room->loadout.weapon1 : s_room->loadout.weapon2),
                 s_room->weaponSlot == slot, hover);
             M5.Display.setTextColor(CYAN, hover ? 0x18C3 :
-                (s_room->weaponSlot == slot ? NAVY : 0x0841));
+                (s_room->weaponSlot == slot ? NAVY : BLACK));
             M5.Display.drawString(slot == 0 ? "W1" : "W2", 286, y + 3);
         }
     }
     else
     {
-        const uint8_t selected = s_room->category == 0 ? s_room->loadout.arms :
-            (s_room->category == 1 ? s_room->loadout.legs : s_room->loadout.thruster);
+        const uint8_t selected = shown == 0 ? s_room->loadout.arms :
+            (shown == 1 ? s_room->loadout.legs : s_room->loadout.thruster);
         drawHudTile(211, 91, 98, 41, "標準型", selected == 0,
                     s_room->hangarFocus == 5);
-        const char* variant = s_room->category == 0 ? "強襲型" :
-            (s_room->category == 1 ? "高機動型" : "シアン型");
+        const char* variant = shown == 0 ? "強襲型" :
+            (shown == 1 ? "高機動型" : "シアン型");
         drawHudTile(211, 140, 98, 41, variant, selected == 1,
                     s_room->hangarFocus == 6);
-        if (s_room->category == 2 &&
+        if (shown == 2 &&
             !(s_room->flags & PROGRESS_CYAN_THRUSTER_OWNED))
         {
-            M5.Display.setTextColor(YELLOW, selected == 1 ? NAVY : 0x0841);
+            M5.Display.setTextColor(YELLOW, selected == 1 ? NAVY : BLACK);
             M5.Display.drawString("LOCK", 276, 166);
         }
+    }
     }
     M5.Display.setFont(&fonts::lgfxJapanGothic_16);
     drawHudTile(6, 207, 88, 27, "戻る", false,
                 s_room->hangarFocus == 7);
-    drawHudTile(99, 207, 103, 27, s_room->previewRear ? "前面表示" : "背面表示",
-                false, s_room->hangarFocus == 8);
     M5.Display.setFont(&fonts::Font0);
-    M5.Display.setTextColor(DARKGREY, BLACK);
-    M5.Display.drawString("BALL MOVE / M1 SELECT", 211, 213);
+    M5.Display.setTextColor(CYAN, BLACK);
+    M5.Display.drawString(full ? "FULL TAB: FRONT / REAR" : "BALL MOVE / M1 SELECT", 105, 211);
+    M5.Display.drawString(full ? "BALL MOVE / M1 SELECT" : "FULL TAB: WHOLE BODY", 105, 223);
+    M5.Display.setFont(&fonts::lgfxJapanGothic_16);
 }
 
 void loadIzSdFrames()
@@ -442,16 +500,16 @@ void drawLoungeScene()
 
     if (core2_glass2_dialogue_active())
     {
-        g.fillRect(12, 50, 296, 128, 0x0862);
+        g.fillRect(12, 50, 296, 128, BLACK);
         g.drawRect(12, 50, 296, 128, CYAN);
         g.setFont(&fonts::Font0);
-        g.setTextColor(CYAN, 0x0862);
+        g.setTextColor(CYAN, BLACK);
         g.drawString("DIALOGUE LINK / IZ", 23, 62);
-        g.setTextColor(WHITE, 0x0862);
+        g.setTextColor(WHITE, BLACK);
         g.drawString("GLASS2で返答を選択", 23, 88);
         g.drawString("C / M2  SELECT", 23, 116);
         g.drawString("B / M1  NEXT / OK", 23, 132);
-        g.setTextColor(DARKGREY, 0x0862);
+        g.setTextColor(DARKGREY, BLACK);
         g.drawString("会話中...", 23, 157);
         const uint8_t expression = min((uint8_t)9,
             core2_glass2_lounge_expression());
@@ -473,13 +531,13 @@ void drawLoungeScene()
 
     if ((int32_t)(s_room->sleepMessageUntilMs - millis()) > 0)
     {
-        g.fillRect(12, 50, 296, 128, 0x0862);
+        g.fillRect(12, 50, 296, 128, BLACK);
         g.drawRect(12, 50, 296, 128, CYAN);
         g.setFont(&fonts::Font0);
-        g.setTextColor(CYAN, 0x0862);
+        g.setTextColor(CYAN, BLACK);
         g.drawString("IZ / SLEEPING", 23, 62);
         g.setFont(&fonts::lgfxJapanGothic_16);
-        g.setTextColor(WHITE, 0x0862);
+        g.setTextColor(WHITE, BLACK);
         g.drawString("よく眠っているようだ", 23, 91);
         g.drawString("そっとしておこう", 23, 118);
         g.drawPng(iz_sleep_portrait_start,
@@ -487,13 +545,12 @@ void drawLoungeScene()
         g.pushSprite(0, 0);
         return;
     }
-    g.fillRect(12, 52, 296, 127, 0x18C5);
     // Rear wall and floor establish a small room with enough open space for
     // random walking. Furniture is deliberately low-detail in this prototype.
-    g.fillRect(12, 52, 296, 79, 0x10A4);
-    g.fillRect(12, 131, 296, 48, 0x2945);
+    g.fillRect(12, 52, 296, 79, BLACK);
+    g.fillRect(12, 131, 296, 48, BLACK);
     for (int y = 136; y < 179; y += 11)
-        g.drawFastHLine(12, y, 296, 0x39C7);
+        g.drawFastHLine(12, y, 296, 0x1082);
     g.fillRect(25, 78, 66, 42, 0x2108); // sofa
     g.drawRect(25, 78, 66, 42, DARKCYAN);
     g.fillRect(31, 87, 25, 24, 0x31AA);
@@ -584,9 +641,9 @@ void drawLoungeScene()
 
 void drawButton(int x, const char* label, bool accented)
 {
-    M5.Display.fillRect(x, 190, 136, 36, accented ? NAVY : DARKGREY);
+    M5.Display.fillRect(x, 190, 136, 36, accented ? NAVY : BLACK);
     M5.Display.drawRect(x, 190, 136, 36, accented ? CYAN : WHITE);
-    M5.Display.setTextColor(WHITE, accented ? NAVY : DARKGREY);
+    M5.Display.setTextColor(WHITE, accented ? NAVY : BLACK);
     M5.Display.drawString(label, x + 17, 199);
 }
 
@@ -598,7 +655,7 @@ void drawRoom()
     M5.Display.setFont(&fonts::lgfxJapanGothic_16);
     M5.Display.setTextSize(1);
     M5.Display.setTextColor(CYAN, BLACK);
-    M5.Display.drawString(s_room->hangar ? "格納庫 / HANGAR" : "イズのラウンジ", 13, 13);
+    if (!s_room->hangar) M5.Display.drawString("イズのラウンジ", 13, 13);
     if (s_room->hangar)
     {
         drawHangar();
@@ -700,20 +757,30 @@ bool activateHangarAt(int x, int y)
 {
     if (!s_room || !s_room->hangar) return false;
     if (pointIn(x, y, 6, 207, 88, 27)) return true;
-    if (pointIn(x, y, 6, 34, 308, 26))
+    if (pointIn(x, y, 68, 3, 246, 26))
     {
-        s_room->category = (uint8_t)constrain((x - 6) / 78, 0, 3);
+        s_room->category = (uint8_t)constrain((x - 68) / 62, 0, 3);
+        s_room->hangarFocus = s_room->category;
         drawRoom();
     }
-    else if (pointIn(x, y, 6, 64, 196, 138) ||
-             pointIn(x, y, 99, 207, 103, 27))
+    else if (pointIn(x, y, 6, 3, 58, 26))
+    {
+        if (hangarFullView()) s_room->previewRear = !s_room->previewRear;
+        s_room->hangarFocus = 8;
+        drawRoom();
+    }
+    else if ((hangarFullView() && pointIn(x, y, 6, 31, 308, 174)) ||
+             pointIn(x, y, 6, 64, 196, 138))
     {
         s_room->previewRear = !s_room->previewRear;
+        s_room->hangarFocus = 8;
         drawRoom();
     }
-    else if (pointIn(x, y, 211, 91, 98, 90))
+    else if (!hangarFullView() && pointIn(x, y, 211, 91, 98, 90))
     {
+        if (s_room->hangarFocus < 4) s_room->category = s_room->hangarFocus;
         const uint8_t row = y < 136 ? 0 : 1;
+        s_room->hangarFocus = 5 + row;
         if (s_room->category == 3) cycleWeapon(row);
         else selectPart(row);
     }
@@ -723,8 +790,8 @@ bool activateHangarAt(int x, int y)
 bool activateHangarFocus()
 {
     static const int16_t focusPoints[9][2] = {
-        {43, 47}, {121, 47}, {199, 47}, {277, 47},
-        {104, 128}, {260, 111}, {260, 160}, {50, 220}, {150, 220}
+        {97, 16}, {159, 16}, {221, 16}, {283, 16},
+        {104, 128}, {260, 111}, {260, 160}, {50, 220}, {35, 16}
     };
     const uint8_t focus = s_room && s_room->hangarFocus <= 8
         ? s_room->hangarFocus : 0;
@@ -736,20 +803,23 @@ void moveHangarFocus(int horizontal, int vertical)
     uint8_t f = s_room->hangarFocus;
     if (horizontal)
     {
-        if (f <= 3) f = (uint8_t)((f + 4 + horizontal) % 4);
+        if (f == 8) f = horizontal > 0 ? 0 : 3;
+        else if (f <= 3) {
+            const int next = (int)f + horizontal;
+            f = (next < 0 || next > 3) ? 8 : (uint8_t)next;
+        }
         else if (f == 4 && horizontal > 0) f = 5;
         else if ((f == 5 || f == 6) && horizontal < 0) f = 4;
-        else if (f == 7 && horizontal > 0) f = 8;
-        else if (f == 8 && horizontal < 0) f = 7;
+        else if (f == 7) f = 8;
     }
     else if (vertical)
     {
-        if (f <= 3) f = (f <= 1) ? 4 : 5;
+        if (f <= 3) { s_room->category = f; f = vertical > 0 ? 5 : 7; }
         else if (f == 4) f = vertical < 0 ? 1 : 7;
-        else if (f == 5) f = vertical < 0 ? 3 : 6;
-        else if (f == 6) f = vertical < 0 ? 5 : 8;
-        else if (f == 7) f = vertical < 0 ? 4 : 0;
-        else if (f == 8) f = vertical < 0 ? 6 : 0;
+        else if (f == 5) f = vertical < 0 ? s_room->category : 6;
+        else if (f == 6) f = vertical < 0 ? 5 : 7;
+        else if (f == 7) f = 8;
+        else if (f == 8) f = vertical > 0 ? 4 : 7;
     }
     if (f != s_room->hangarFocus)
     {
@@ -774,7 +844,7 @@ void mode_room_begin(bool hangar)
     s_room->previewRear = false;
     s_room->category = 0;
     s_room->weaponSlot = 0;
-    s_room->hangarFocus = 0;
+    s_room->hangarFocus = 8;
     s_room->hangarNavLatched = false;
     s_room->hangarNeutralSinceMs = 0;
     s_room->lastNavMs = millis();
@@ -826,6 +896,14 @@ bool mode_room_update()
     const bool dialogueAtPollStart = !s_room->hangar && core2_glass2_dialogue_active();
     GameInputState input = {};
     game_input_poll(&input);
+    static bool redrawAfterConfig = false;
+    if (core2_config_is_active()) {
+        redrawAfterConfig = true;
+        core2_config_render();
+        return false;
+    }
+    if (redrawAfterConfig) { drawRoom(); redrawAfterConfig = false; }
+    if (input.pressed & Ete::ExitMask) return true;
     const bool touchDown = M5.Touch.getCount() > 0;
     bool touchActionHandled = false;
     const bool dialogueOwnsTouch = !s_room->hangar &&
@@ -884,7 +962,14 @@ bool mode_room_update()
         const int ay = abs((int)input.aim_y);
         // One physical ball gesture advances exactly one tile. It must return
         // close to neutral before another navigation edge can be generated.
-        if (ax <= 4 && ay <= 4)
+        const int dx = !!(input.pressed & GAME_INPUT_TURN_RIGHT) - !!(input.pressed & GAME_INPUT_TURN_LEFT);
+        const int dy = !!(input.pressed & GAME_INPUT_BACKWARD) - !!(input.pressed & GAME_INPUT_FORWARD);
+        if (dx || dy) {
+            s_room->hangarNavLatched = true;
+            s_room->hangarNeutralSinceMs = 0;
+            moveHangarFocus(dx, dy);
+        }
+        else if (ax <= 4 && ay <= 4)
         {
             if (!s_room->hangarNeutralSinceMs)
                 s_room->hangarNeutralSinceMs = millis();

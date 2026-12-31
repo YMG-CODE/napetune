@@ -1,3 +1,4 @@
+#include "ete_keys.h"
 #include <Arduino.h>
 #include <M5Unified.h>
 
@@ -786,6 +787,12 @@ bool tuning_mode_update()
     const uint32_t now = millis();
     GameInputState input = {};
     game_input_poll(&input);
+    if (core2_config_is_active()) {
+        s_dirty = true;
+        core2_config_render();
+        return false;
+    }
+    if (input.pressed & Ete::ExitMask) return true;
 
     NapeTuningSnapshot state = {};
     nape_tuning_get_snapshot(&state);
@@ -881,7 +888,7 @@ bool tuning_mode_update()
         s_keyConfirm = false;
         s_dirty = true;
     }
-    else if (M5.BtnA.wasPressed())
+    else if ((M5.BtnA.wasPressed() || (Ete::abcPressed & 1)))
     {
         if (!s_keyEditor)
             requestActiveLayer((uint8_t)((s_viewLayer + 7) & 7));
@@ -904,7 +911,7 @@ bool tuning_mode_update()
         }
         s_dirty = true;
     }
-    else if (M5.BtnC.wasPressed())
+    else if ((M5.BtnC.wasPressed() || (Ete::abcPressed & 4)))
     {
         if (!s_keyEditor)
             requestActiveLayer((uint8_t)((s_viewLayer + 1) & 7));
@@ -926,7 +933,7 @@ bool tuning_mode_update()
     }
     // Tuning decisions must not depend on the assignment of NapePro's M1.
     // Core2 B remains available on every layer and is the sole confirm key.
-    const bool selectPressed = M5.BtnB.wasPressed();
+    const bool selectPressed = (M5.BtnB.wasPressed() || (Ete::abcPressed & 2));
     if (s_keyEditor && selectPressed)
     {
         if (s_selectingCategory)

@@ -1,3 +1,4 @@
+#include "ete_keys.h"
 // Software logic: MIT. Embedded creative content: see CONTENT_LICENSE.md and CONTENT_MANIFEST.json.
 #include <Arduino.h>
 #include <M5Unified.h>
@@ -39,7 +40,7 @@ constexpr float AIR_LOCK_MIN_ALTITUDE_M = 1700.0f;
 constexpr float TARGET_LOCK_MAX_RANGE = 38.0f;
 constexpr float FLIGHT_FORM_HUD_SPEED_THRESHOLD = 160.0f;
 constexpr uint16_t HUD_BG = 0x00E0;
-constexpr uint32_t REAR_MISSILE_APPROACH_MS = 5200;
+constexpr uint32_t REAR_MISSILE_APPROACH_MS = 8000;
 constexpr uint32_t REAR_MISSILE_ESCAPE_MS = 1100;
 constexpr uint32_t REAR_MISSILE_COOLDOWN_MS = 15000;
 constexpr uint32_t FLARE_COOLDOWN_MS = 2100;
@@ -68,6 +69,10 @@ int s_showcaseTouchStartX = 0;
 int s_showcaseTouchStartY = 0;
 int s_showcaseTouchLastX = 0;
 int s_showcaseTouchLastY = 0;
+uint32_t s_showcaseTouchStartMs = 0;
+int s_showcaseTouchMaxMove = 0;
+uint8_t s_showcaseKvBrightnessIndex = 0;
+constexpr uint8_t SHOWCASE_KV_LEVELS[3] = {176, 200, 255};
 volatile uint8_t s_modelCaptureRequest = 0;
 bool s_modelCaptureClean = false;
 bool s_hybridRenderEnabled = true;
@@ -97,8 +102,8 @@ float s_demoExitTravel = 0.0f;
 bool s_demoRevealFlareLaunched = false;
 bool s_demoRevealMissileAlerted = false;
 uint32_t s_demoRevealTransformStartMs = 0;
-uint8_t s_demoKvLastFadeStep = 255;
-constexpr uint8_t DEMO_KILLS_TO_UNLOCK = 40;
+int16_t s_demoKvLastFadeStep = -1;
+constexpr uint8_t DEMO_KILLS_TO_UNLOCK = 20;
 constexpr uint32_t DEMO_ESCAPE_MS = 30000;
 constexpr float DEMO_EXIT_DISTANCE = 760.0f;
 constexpr uint32_t EXIT_HOLD_MS = 1500;
@@ -196,9 +201,18 @@ constexpr uint32_t BEAM_CHARGE_MS = 750;
 constexpr uint32_t BEAM_FIRE_MS = 2400;
 constexpr uint32_t BEAM_COOLDOWN_MS = 450;
 constexpr uint32_t BEAM_IGNITION_MS = 140;
-constexpr uint32_t MISSILE_FLIGHT_MS = 760;
-constexpr uint32_t MISSILE_EFFECT_MS = 1460;
+constexpr uint32_t MISSILE_FLIGHT_MS = 1000;
+constexpr uint32_t MISSILE_EFFECT_MS = 1700;
 constexpr uint32_t MISSILE_BLAST_MS = MISSILE_EFFECT_MS - MISSILE_FLIGHT_MS;
+// Fixed pool of perspective tracers; visual only, independent of damage timing.
+struct BarrageTracer {
+    bool active=false;
+    uint32_t born=0;
+    float muzzleX=0,muzzleY=0,targetX=0,targetY=0;
+};
+BarrageTracer s_barrageTracers[16];
+uint8_t s_barrageHead=0;
+uint32_t s_barrageLastShot=0;
 constexpr uint32_t CANNON_EFFECT_MS = 340;
 constexpr uint32_t BLADE_CHARGE_MS = 450;
 constexpr uint32_t BLADE_DUAL_DEPLOY_MS = 700;
@@ -319,6 +333,8 @@ struct EnemyShot
     uint16_t durationMs;
     int16_t startX, startY;
     int16_t aimX, aimY;
+    float guidedAimX, guidedAimY;
+    uint32_t guideUpdatedMs;
     EnemyShotKind kind;
 };
 constexpr int ENEMY_SHOT_MAX = 7;
@@ -838,8 +854,8 @@ void updateInterceptor(float dt, uint32_t now)
             (s_interceptorPattern == InterceptorPattern::DIRECT ? offsetX * 0.25f : offsetX);
         s_interceptorY = s_shipY +
             (s_interceptorPattern == InterceptorPattern::DIRECT ? offsetY * 0.25f : offsetY);
-        s_interceptorZ = random(300, 430) / 10.0f;
-        s_interceptorClosure = random(85, 155) / 10.0f;
+        s_interceptorZ = random(450, 600) / 10.0f;
+        s_interceptorClosure = random(55, 95) / 10.0f;
         s_interceptorActive = true;
         s_interceptorWarned = false;
         Serial.printf("[MECHA INTERCEPT] INBOUND target=4 pattern=%u closure=%.1f\n",
@@ -855,14 +871,14 @@ void updateInterceptor(float dt, uint32_t now)
         s_interceptorY += (s_shipY - s_interceptorY) * min(1.0f, dt * 2.8f);
     }
     else if (!s_interceptorWarned && s_interceptorPattern == InterceptorPattern::FEINT &&
-             s_interceptorZ < 28.0f)
+             s_interceptorZ < 38.0f)
     {
         s_interceptorX += (s_shipX - s_interceptorX) * min(1.0f, dt * 5.0f);
         s_interceptorY += (s_shipY - s_interceptorY) * min(1.0f, dt * 5.0f);
     }
-    const float closureSpeed = s_interceptorClosure + s_currentSpeed * 0.20f;
+    const float closureSpeed = s_interceptorClosure + s_currentSpeed * 0.12f;
     s_interceptorZ -= closureSpeed * dt;
-    if (!s_interceptorWarned && s_interceptorZ <= 22.0f)
+    if (!s_interceptorWarned && s_interceptorZ <= 32.0f)
     {
         s_interceptorWarned = true;
         Serial.println("[MECHA INTERCEPT] COLLISION COURSE");
@@ -1744,6 +1760,45 @@ void drawBossMecha(int x, int y, int size, uint32_t now)
     }
 }
 
+// A compact silhouette follows the actual projected flight tangent.
+// All geometry is drawn directly; no extra sprite buffers or particles.
+static void drawHostileMissile(int x, int y, float dx, float dy, int progress,
+                               uint16_t accent)
+{
+    const float length = sqrtf(dx * dx + dy * dy);
+    if (length > 0.01f) { dx /= length; dy /= length; }
+    else { dx = 0.0f; dy = 1.0f; }
+    struct Point { int x; int y; };
+    const auto point = [&](float along, float across) -> Point {
+        return {x + (int)lroundf(dx * along - dy * across),
+                y + (int)lroundf(dy * along + dx * across)};
+    };
+    const float half = 2.5f + progress * (2.0f / 255.0f);
+    const float width = 0.8f + progress * (0.5f / 255.0f);
+    const float fin = 1.8f + progress * (0.8f / 255.0f);
+    const Point outlineTip = point(half + 2, 0);
+    const Point outlineL = point(-half, -width - 1);
+    const Point outlineR = point(-half, width + 1);
+    s_frame.fillTriangle(outlineTip.x, outlineTip.y,
+                         outlineL.x, outlineL.y, outlineR.x, outlineR.y, BLACK);
+    const Point tip = point(half + 1, 0);
+    const Point left = point(-half + 1, -width);
+    const Point right = point(-half + 1, width);
+    s_frame.fillTriangle(tip.x, tip.y, left.x, left.y, right.x, right.y, 0x9CF3);
+    const Point rear = point(-half, 0);
+    const Point finRoot = point(-half + 2, 0);
+    const Point finL = point(-half - 1, -fin);
+    const Point finR = point(-half - 1, fin);
+    s_frame.drawLine(finL.x, finL.y, finRoot.x, finRoot.y, accent);
+    s_frame.drawLine(finR.x, finR.y, finRoot.x, finRoot.y, accent);
+    s_frame.drawLine(rear.x, rear.y, tip.x, tip.y, 0xDEFB);
+    s_frame.drawPixel(tip.x, tip.y, WHITE);
+    const Point exhaust = point(-half - 5, 0);
+    const Point flame = point(-half - 2, 0);
+    s_frame.drawLine(exhaust.x, exhaust.y, rear.x, rear.y, 0x8200);
+    s_frame.drawLine(flame.x, flame.y, rear.x, rear.y, ORANGE);
+}
+
 void drawEnemyShots(uint32_t now)
 {
     bool missileThreat = false;
@@ -1753,37 +1808,49 @@ void drawEnemyShots(uint32_t now)
         const uint32_t age = now - shot.startMs;
         if (age >= shot.durationMs) continue;
         const int p = (int)(age * 255 / shot.durationMs);
+        if (shot.kind != EnemyShotKind::CANNON &&
+            age >= shot.durationMs * 65U / 100U)
+        {
+            // Two quiet corner ticks replace the large destination rings.
+            const uint16_t mark = shot.kind == EnemyShotKind::HOMING_MISSILE
+                ? 0x6810 : 0x7800;
+            s_frame.drawFastHLine(shot.aimX - 4, shot.aimY - 4, 3, mark);
+            s_frame.drawFastVLine(shot.aimX - 4, shot.aimY - 4, 3, mark);
+            s_frame.drawFastHLine(shot.aimX + 2, shot.aimY + 4, 3, mark);
+            s_frame.drawFastVLine(shot.aimX + 4, shot.aimY + 2, 3, mark);
+        }
         const int x = shot.startX + (shot.aimX - shot.startX) * p / 255;
         const int y = shot.startY + (shot.aimY - shot.startY) * p / 255;
         if (shot.kind == EnemyShotKind::CANNON)
         {
-            const int tailP = max(0, p - 42);
+            const int tailP = max(0, p - 18);
             const int tx = shot.startX + (shot.aimX - shot.startX) * tailP / 255;
             const int ty = shot.startY + (shot.aimY - shot.startY) * tailP / 255;
-            s_frame.drawLine(tx, ty, x, y, p < 150 ? ORANGE : WHITE);
-            s_frame.drawPixel(x, y, YELLOW);
-        }
-        else if (shot.kind == EnemyShotKind::HOMING_MISSILE)
-        {
-            missileThreat = true;
-            const int curve = (int)(sinf(p * PI / 255.0f) * 17.0f);
-            const int side = (shot.startX & 1) ? -1 : 1;
-            const int mx = x + side * curve;
-            s_frame.drawLine(mx - side * 7, y-3, mx, y, ORANGE);
-            s_frame.drawLine(mx - side * 4, y-2, mx, y, RED);
-            s_frame.fillCircle(mx, y, 2, WHITE);
+            // Dark silhouette separates hostile tracers from white star streaks.
+            s_frame.drawLine(tx, ty - 1, x, y - 1, BLACK);
+            s_frame.drawLine(tx, ty + 1, x, y + 1, BLACK);
+            s_frame.drawLine(tx, ty, x, y, ORANGE);
+            s_frame.fillCircle(x, y, 3, BLACK);
+            s_frame.fillCircle(x, y, 1 + p / 200, ORANGE);
+            s_frame.drawPixel(x, y, WHITE);
         }
         else
         {
-            // Unguided missile: a bright, straight trajectory. It is faster
-            // but commits to the player's old position and can be sidestepped.
             missileThreat = true;
-            const int tailP = max(0, p - 58);
-            const int tx = shot.startX + (shot.aimX - shot.startX) * tailP / 255;
-            const int ty = shot.startY + (shot.aimY - shot.startY) * tailP / 255;
-            s_frame.drawLine(tx, ty, x, y, YELLOW);
-            s_frame.drawLine((tx+x)/2, (ty+y)/2, x, y, WHITE);
-            s_frame.fillCircle(x, y, 2, ORANGE);
+            const int previousP = max(0, p - 10);
+            const int previousX = shot.startX + (shot.aimX - shot.startX) * previousP / 255;
+            const int previousY = shot.startY + (shot.aimY - shot.startY) * previousP / 255;
+            if (shot.kind == EnemyShotKind::HOMING_MISSILE)
+            {
+                const int side = (shot.startX & 1) ? -1 : 1;
+                const int curve = (int)(sinf(p * PI / 255.0f) * 17.0f);
+                const int previousCurve = (int)(sinf(previousP * PI / 255.0f) * 17.0f);
+                const int mx = x + side * curve;
+                drawHostileMissile(mx, y, mx - previousX - side * previousCurve,
+                                   y - previousY, p, MAGENTA);
+            }
+            else
+                drawHostileMissile(x, y, x - previousX, y - previousY, p, RED);
         }
     }
     const uint32_t cutAge = now - s_missileCutStartMs;
@@ -2087,10 +2154,19 @@ void updateEnemyWeapons(uint32_t now)
         ++activeShots;
         if (enemyShotIsMissile(shot.kind)) ++activeMissiles;
         if (shot.kind != EnemyShotKind::HOMING_MISSILE) continue;
+        // Guidance commits at 65% of flight. The remaining 35% is a
+        // readable path the player can leave vertically or laterally.
+        const uint32_t age = now - shot.startMs;
+        if (age >= shot.durationMs * 65U / 100U) continue;
+        const uint32_t guidanceMs = now - shot.guideUpdatedMs;
+        shot.guideUpdatedMs = now;
+        const float follow = 1.0f - expf(-(float)guidanceMs / 350.0f);
         const int shipX = constrain(CX + (int)(s_shipX * 19.0f), 42, W-42);
         const int shipY = constrain(153 + (int)(s_shipY * 18.0f), 102, H-16);
-        shot.aimX += (shipX - shot.aimX) / 5;
-        shot.aimY += (shipY - shot.aimY) / 5;
+        shot.guidedAimX += (shipX - shot.guidedAimX) * follow;
+        shot.guidedAimY += (shipY - shot.guidedAimY) * follow;
+        shot.aimX = (int16_t)lroundf(shot.guidedAimX);
+        shot.aimY = (int16_t)lroundf(shot.guidedAimY);
     }
     const uint32_t phaseAge = now - s_bossPhaseStartMs;
     const bool bossBarrageWindow = s_bossBattleActive &&
@@ -2100,7 +2176,7 @@ void updateEnemyWeapons(uint32_t now)
     const bool majorThreatActive = s_rearMissileActive || s_interceptorActive ||
         s_bossMovePhase == BossMovePhase::CHARGE_WINDUP ||
         s_bossMovePhase == BossMovePhase::CHARGE;
-    const int maxActiveShots = majorThreatActive ? 1 : (bossBarrageWindow ? 4 : 2);
+    const int maxActiveShots = majorThreatActive ? 0 : (bossBarrageWindow ? 3 : 2);
     const int maxActiveMissiles = majorThreatActive ? 0 : (bossBarrageWindow ? 2 : 1);
 
     static const int shooters[] = {1, MISSION_TARGET, 3, 5, 7};
@@ -2123,6 +2199,9 @@ void updateEnemyWeapons(uint32_t now)
         shot.startY = s_targetScreenY[target];
         shot.aimX = constrain(CX + (int)(s_shipX * 19.0f), 42, W-42);
         shot.aimY = constrain(153 + (int)(s_shipY * 18.0f), 102, H-16);
+        shot.guidedAimX = shot.aimX;
+        shot.guidedAimY = shot.aimY;
+        shot.guideUpdatedMs = now;
         const uint32_t bossPhaseAge = now - s_bossPhaseStartMs;
         const bool bossBarrage = target == MISSION_TARGET &&
             (s_bossMovePhase == BossMovePhase::ATTACK_PASS ||
@@ -2151,22 +2230,24 @@ void updateEnemyWeapons(uint32_t now)
         if (enemyShotIsMissile(shot.kind) && activeMissiles >= maxActiveMissiles)
             shot.kind = EnemyShotKind::CANNON;
 
-        shot.durationMs = shot.kind == EnemyShotKind::HOMING_MISSILE ? random(980, 1320)
-                        : shot.kind == EnemyShotKind::DUMB_MISSILE ? random(620, 850)
-                        : random(430, 610);
+        shot.durationMs = shot.kind == EnemyShotKind::HOMING_MISSILE ? random(1800, 2400)
+                        : shot.kind == EnemyShotKind::DUMB_MISSILE ? random(1400, 1850)
+                        : random(900, 1250);
         const uint32_t cadence = target == MISSION_TARGET
-            ? (bossBarrage ? random(650, 980) : random(1800, 3000))
-            : random(2400, 4600);
+            ? (bossBarrage ? random(900, 1300) : random(2400, 3800))
+            : random(3000, 5200);
         s_enemyNextFireMs[target] = now + cadence;
         ++activeShots;
         if (enemyShotIsMissile(shot.kind)) ++activeMissiles;
         ++s_enemyVolleyShots;
-        const uint8_t volleyLimit = bossBarrageWindow ? 5 : 3;
+        s_enemyQuietUntilMs = now + (bossBarrageWindow
+            ? random(800, 1200) : random(1200, 1700));
+        const uint8_t volleyLimit = bossBarrageWindow ? 3 : 2;
         if (s_enemyVolleyShots >= volleyLimit)
         {
             s_enemyVolleyShots = 0;
             s_enemyQuietUntilMs = now + (bossBarrageWindow
-                ? random(1200, 1900) : random(1900, 3200));
+                ? random(1800, 2800) : random(2600, 3800));
         }
         const char* weaponName = shot.kind == EnemyShotKind::HOMING_MISSILE
             ? "HOMING" : shot.kind == EnemyShotKind::DUMB_MISSILE
@@ -2237,8 +2318,15 @@ void updateEnemyWeapons(uint32_t now)
         const uint32_t rollAge = now - s_rollStartMs;
         const int currentShipX = constrain(CX + (int)(s_shipX * 19.0f), 42, W-42);
         const int currentShipY = constrain(153 + (int)(s_shipY * 18.0f), 102, H-16);
-        const bool flightPathDodge = shot.kind == EnemyShotKind::DUMB_MISSILE &&
-            (abs(currentShipX - shot.aimX) > 15 || abs(currentShipY - shot.aimY) > 13);
+        // Every visible projectile must actually overlap the ship at arrival.
+        // Fixed cannon/dumb shots retain launch aim; homing aim freezes late.
+        const int dx = currentShipX - shot.aimX;
+        const int dy = currentShipY - shot.aimY;
+        const int hitRadiusX = shot.kind == EnemyShotKind::CANNON ? 8 : 12;
+        const int hitRadiusY = shot.kind == EnemyShotKind::CANNON ? 7 : 10;
+        const bool flightPathDodge =
+            dx * dx * hitRadiusY * hitRadiusY + dy * dy * hitRadiusX * hitRadiusX >
+            hitRadiusX * hitRadiusX * hitRadiusY * hitRadiusY;
         const bool evaded = flightPathDodge ||
             (s_rollActive && rollAge >= 80 && rollAge <= 560) ||
             (shot.kind == EnemyShotKind::HOMING_MISSILE &&
@@ -2446,7 +2534,7 @@ void drawTargets()
             {
                 s_frame.drawLine(p.x-size, p.y+size, p.x, p.y+size/3, RED);
                 s_frame.drawLine(p.x+size, p.y+size, p.x, p.y+size/3, RED);
-                if (z <= 22.0f)
+                if (z <= 32.0f)
                 {
                     const uint16_t warning = ((now / 120) & 1) ? RED : ORANGE;
                     s_frame.drawRect(p.x-size-4, p.y-size-4,
@@ -2556,7 +2644,7 @@ void drawTargets()
         const int dx = p.x - (int)s_freeAimX;
         const int dy = p.y - (int)s_freeAimY;
         const int distance2 = dx*dx + dy*dy;
-        const bool priorityThreat = i == INTERCEPTOR_TARGET && z <= 22.0f;
+        const bool priorityThreat = i == INTERCEPTOR_TARGET && z <= 32.0f;
         const int captureRadius = currentWeaponCaptureRadius(z, priorityThreat)
                                 + (i == MISSION_TARGET ? 10 : 0);
         if (lockEligible && distance2 < captureRadius * captureRadius &&
@@ -2668,7 +2756,7 @@ void drawFlightSpace(bool boost)
     const float starDimTarget = hostileProjectileActive ? 1.0f : 0.0f;
     s_starCombatDim += (starDimTarget - s_starCombatDim) *
                        (hostileProjectileActive ? 0.26f : 0.10f);
-    const int starStep = s_starCombatDim > 0.65f ? 3
+    const int starStep = s_starCombatDim > 0.65f ? 4
                        : s_starCombatDim > 0.18f ? 2 : 1;
 
     // Daytime flight rendering is temporarily hidden. Keep the renderer below
@@ -2727,7 +2815,7 @@ void drawFlightSpace(bool boost)
         // Collapse projected tails to points while hovering. This keeps stars
         // visible as a stationary reference without suggesting forward motion.
         const float tailDepth = s_throttlePercent <= 0.01f ? 0.0f
-            : 0.055f * (1.0f - s_starCombatDim * 0.68f);
+            : 0.055f * (1.0f - s_starCombatDim * 0.95f);
         const float prevInv = 0.65f / (s_stars[i].z + tailDepth);
         const int rawSx = flowCx + (int)(s_stars[i].x * inv * (W / 2));
         const int rawSy = flowCy + (int)(s_stars[i].y * inv * (H / 2));
@@ -2752,7 +2840,7 @@ void drawFlightSpace(bool boost)
         const int py = flowCy + (int)((rolledPy - flowCy) * s_courseLoopCos
                                      + s_courseLoopSin * 72.0f);
         const float nearLevel = 1.0f - constrain((s_stars[i].z - 0.055f) / 0.945f, 0.0f, 1.0f);
-        const float combatBrightness = 1.0f - s_starCombatDim * 0.62f;
+        const float combatBrightness = 1.0f - s_starCombatDim * 0.84f;
         const uint8_t v = (uint8_t)((65 + nearLevel * 190.0f) * combatBrightness);
         const uint16_t color = M5.Display.color565(v, v, v);
         s_frame.drawLine(px, py, sx, sy, color);
@@ -3850,36 +3938,42 @@ void drawShipAndHud(bool boost, float speed)
     }
 
     const uint32_t effectAge = millis() - s_weaponEffectStartMs;
+    // A new cannon shot emits one pair. Never restart an existing tracer when
+    // the next shot arrives; released shots finish travelling into the distance.
+    if (s_weapon==0 && s_weaponEffectStartMs!=0 && effectAge<120 &&
+        s_barrageLastShot!=s_weaponEffectStartMs) {
+        s_barrageLastShot=s_weaponEffectStartMs;
+        for (int side=0;side<2;++side) {
+            BarrageTracer& t=s_barrageTracers[s_barrageHead];
+            s_barrageHead=(s_barrageHead+1)%16;
+            const MechaPoint& muzzle=side?cannonTipR:cannonTipL;
+            t.active=true; t.born=drawNow;
+            t.muzzleX=muzzle.x; t.muzzleY=muzzle.y;
+            // Capture the firing direction: old rounds do not follow the reticle.
+            t.targetX=aimX+(side?1.5f:-1.5f); t.targetY=aimY;
+        }
+    }
+    for (BarrageTracer& t:s_barrageTracers) {
+        if (!t.active) continue;
+        const uint32_t age=drawNow-t.born;
+        if (age>=560) { t.active=false; continue; }
+        // Perspective division, as in the Solenoid cockpit: z grows with time.
+        // A constant world-length trail shrinks naturally with increasing depth.
+        const float z=1.0f+age*0.022f;
+        const float tailZ=max(1.0f,z-0.85f);
+        const float dx=t.muzzleX-t.targetX,dy=t.muzzleY-t.targetY;
+        const int x0=lroundf(t.targetX+dx/tailZ),y0=lroundf(t.targetY+dy/tailZ);
+        const int x1=lroundf(t.targetX+dx/z),y1=lroundf(t.targetY+dy/z);
+        const uint16_t trail=age<220?ORANGE:age<420?0xFCA0:0xA300;
+        const uint16_t core=age<300?WHITE:age<460?YELLOW:0xD5A0;
+        s_frame.drawLine(x0,y0,x1,y1,trail);
+        if (z<3.6f) s_frame.drawLine(x0+1,y0,x1+1,y1,trail);
+        s_frame.drawPixel(x1,y1,core);
+        if (age<220) s_frame.drawPixel(x1,y1-1,core);
+    }
     const bool targetImpact = s_lockedTarget >= 0;
     if (s_weapon == 0 && effectAge < CANNON_EFFECT_MS)
     {
-        // Fire from the actual shoulder muzzles toward the boresight. Spread is
-        // perpendicular to that line, so it never drifts upward in screen space.
-        const int muzzleMidX = (cannonTipL.x + cannonTipR.x) / 2;
-        const int muzzleMidY = (cannonTipL.y + cannonTipR.y) / 2;
-        const float boreDx = (float)(aimX - muzzleMidX);
-        const float boreDy = (float)(aimY - muzzleMidY);
-        const float boreLen = max(1.0f, sqrtf(boreDx * boreDx + boreDy * boreDy));
-        const float perpX = -boreDy / boreLen;
-        const float perpY =  boreDx / boreLen;
-        for (int i = 0; i < 5; ++i)
-        {
-            const int progress = (int)(effectAge * 2 + i * 37) % 220;
-            const int spread = (i - 2) * 3;
-            const int tx = aimX + (int)(perpX * spread);
-            const int ty = aimY + (int)(perpY * spread);
-            const MechaPoint& muzzle = (i & 1) ? cannonTipR : cannonTipL;
-            const int x0 = muzzle.x + (tx - muzzle.x) * progress / 255;
-            const int y0 = muzzle.y + (ty - muzzle.y) * progress / 255;
-            const int x1 = muzzle.x + (tx - muzzle.x) * min(progress + 38, 255) / 255;
-            const int y1 = muzzle.y + (ty - muzzle.y) * min(progress + 38, 255) / 255;
-            const int hotX = x0 + (x1 - x0) * 2 / 3;
-            const int hotY = y0 + (y1 - y0) * 2 / 3;
-            s_frame.drawLine(x0, y0, x1, y1, 0xF980);
-            s_frame.drawLine(hotX, hotY, x1, y1,
-                             (i & 1) ? YELLOW : WHITE);
-            s_frame.drawPixel(x1, y1, WHITE);
-        }
         // Alternating twin gun ports pulse with the 120 ms firing cadence.
         const int flashSide = ((effectAge / 42) & 1) ? 1 : -1;
         const MechaPoint& flashMuzzle = flashSide > 0 ? cannonTipR : cannonTipL;
@@ -3940,10 +4034,12 @@ void drawShipAndHud(bool boost, float speed)
                 const int dx = mx - tx;
                 const int dy = my - ty;
                 const int magnitude = max(1, max(abs(dx), abs(dy)));
-                const int ux = dx * 3 / magnitude;
-                const int uy = dy * 3 / magnitude;
-                const int px = -dy * 2 / magnitude;
-                const int py =  dx * 2 / magnitude;
+                const int bodyLength = p < 155 ? 3 : p < 220 ? 2 : 1;
+                const int bodyWidth = p < 180 ? 2 : 1;
+                const int ux = dx * bodyLength / magnitude;
+                const int uy = dy * bodyLength / magnitude;
+                const int px = -dy * bodyWidth / magnitude;
+                const int py =  dx * bodyWidth / magnitude;
                 const int noseX = mx + ux / 2;
                 const int noseY = my + uy / 2;
                 const int baseX = mx - ux;
@@ -3959,8 +4055,8 @@ void drawShipAndHud(bool boost, float speed)
                 const int plume2Y = baseY - uy;
                 const int plume3X = baseX - ux - ux / 2;
                 const int plume3Y = baseY - uy - uy / 2;
-                s_frame.fillCircle(plume1X, plume1Y, 2, WHITE);
-                s_frame.fillCircle(plume2X, plume2Y, 2, CYAN);
+                s_frame.fillCircle(plume1X, plume1Y, p < 180 ? 2 : 1, WHITE);
+                s_frame.fillCircle(plume2X, plume2Y, p < 155 ? 2 : 1, CYAN);
                 s_frame.fillCircle(plume3X, plume3Y, 1, 0x03EF);
                 s_frame.drawPixel(tx, ty, 0x0210);
             }
@@ -4886,7 +4982,8 @@ void drawDemoResult(bool success, uint32_t now)
 
 void drawDemoEndCard()
 {
-    M5.Display.setBrightness(128);
+    M5.Display.setBrightness(s_showcaseMode
+        ? SHOWCASE_KV_LEVELS[s_showcaseKvBrightnessIndex] : 128);
     napetune_lcd_acquire();
     M5.Display.fillScreen(BLACK);
     M5.Display.setTextDatum(middle_center);
@@ -4918,7 +5015,8 @@ void drawDemoEndCard()
     M5.Display.setTextDatum(middle_center);
     M5.Display.setFont(&fonts::Font2);
     M5.Display.setTextColor(YELLOW, BLACK);
-    M5.Display.drawString("M1/B : BACK TO MENU", 160, 222);
+    M5.Display.drawString(s_showcaseMode
+        ? "TAP:LIGHT  LEFT:KV  M1:MENU" : "M1/B : BACK TO MENU", 160, 222);
     M5.Display.setTextDatum(top_left);
     M5.Display.setFont(&fonts::Font0);
     napetune_lcd_release();
@@ -4926,17 +5024,19 @@ void drawDemoEndCard()
 
 void drawDemoKvCard(uint32_t age)
 {
-    uint8_t brightness = s_showcaseMode ? 128 : 0;
+    const uint8_t showcaseBrightness = SHOWCASE_KV_LEVELS[s_showcaseKvBrightnessIndex];
+    uint8_t brightness = s_showcaseMode ? showcaseBrightness : 0;
     if (!s_showcaseMode && age < 2200)
         brightness = (uint8_t)min(128u, age * 128u / 2200u);
-    else if (s_showcaseMode || age < 4200) brightness = 128;
+    else if (s_showcaseMode || age < 4200)
+        brightness = s_showcaseMode ? showcaseBrightness : 128;
     else if (!s_showcaseMode && age < 6400)
         brightness = (uint8_t)(128u - min(128u,
             (age - 4200u) * 128u / 2200u));
 
-    if (s_demoKvLastFadeStep == 255)
+    if (s_demoKvLastFadeStep < 0)
     {
-        M5.Display.setBrightness(s_showcaseMode ? 128 : 0);
+        M5.Display.setBrightness(s_showcaseMode ? showcaseBrightness : 0);
         napetune_lcd_acquire();
         M5.Display.fillScreen(BLACK);
         M5.Display.drawPng(demo_terminalis_kv_start,
@@ -5212,8 +5312,23 @@ static void dismissExitConfirmation()
     s_lastUpdateMs = millis();
 }
 
-static bool serviceExitConfirmation()
+static bool serviceExitConfirmation(uint32_t pressed)
 {
+    if (pressed & Ete::ExitMask) {
+        if (s_exitConfirmVisible) dismissExitConfirmation();
+        else {
+            s_exitConfirmVisible = true;
+            s_exitConfirmArmed = false;
+            s_exitConfirmTouchWasDown = false;
+            core2_glass2_set_demo_playing(0);
+            drawExitConfirmation();
+        }
+        return false;
+    }
+    if (s_exitConfirmVisible && (pressed & GAME_INPUT_USE)) {
+        dismissExitConfirmation();
+        return false;
+    }
     bool touchDown = false;
     int touchX = -1;
     int touchY = -1;
@@ -5231,9 +5346,9 @@ static bool serviceExitConfirmation()
         {
             s_exitConfirmArmed = true;
         }
-        else if (s_exitConfirmArmed && !s_exitConfirmTouchWasDown)
+        if (s_exitConfirmArmed && ((touchDown && !s_exitConfirmTouchWasDown) || (pressed & GAME_INPUT_FIRE)))
         {
-            if (touchY >= 145 && touchY < 195 && touchX >= 45 && touchX < 140)
+            if ((pressed & GAME_INPUT_FIRE) || (touchY >= 145 && touchY < 195 && touchX >= 45 && touchX < 140))
             {
                 if (!s_demoMode && !s_storyMode)
                 {
@@ -5285,6 +5400,9 @@ static bool serviceExitConfirmation()
 
 void mecha_game_begin(bool demoMode)
 {
+    for (BarrageTracer& t:s_barrageTracers) t={};
+    s_barrageHead=0; s_barrageLastShot=0;
+
     game_input_clear_nape();
     s_showcaseMode = false;
     s_showcaseTouchTracking = false;
@@ -5486,7 +5604,7 @@ void mecha_game_begin(bool demoMode)
     s_demoRevealFlareLaunched = false;
     s_demoRevealMissileAlerted = false;
     s_demoRevealTransformStartMs = 0;
-    s_demoKvLastFadeStep = 255;
+    s_demoKvLastFadeStep = -1;
     s_exitHoldTracking = false;
     s_exitHoldStartedMs = 0;
     s_exitConfirmVisible = false;
@@ -5510,13 +5628,14 @@ void mecha_game_begin_showcase()
     // entering combat or its opening communications.
     mecha_game_begin(false);
     s_showcaseMode = true;
+    s_showcaseKvBrightnessIndex = 0;
     s_showcaseTouchTracking = false;
     s_introCommsTriggered = true;
     s_demoGuideVisible = false;
     s_demoGuideDismissed = true;
     s_demoStoryPhase = DemoStoryPhase::KV_CARD;
     s_demoPhaseStartedMs = millis();
-    s_demoKvLastFadeStep = 255;
+    s_demoKvLastFadeStep = -1;
     core2_glass2_set_demo_playing(0);
     core2_glass2_context("TERMINALIS", "KEY VISUAL", "星間のTERMINALIS");
     drawDemoKvCard(2200);
@@ -5542,7 +5661,11 @@ static int8_t pollShowcaseSwipe()
             s_showcaseTouchTracking = true;
             s_showcaseTouchStartX = x;
             s_showcaseTouchStartY = y;
+            s_showcaseTouchStartMs = millis();
+            s_showcaseTouchMaxMove = 0;
         }
+        s_showcaseTouchMaxMove = max(s_showcaseTouchMaxMove,
+            max(abs(x - s_showcaseTouchStartX), abs(y - s_showcaseTouchStartY)));
         s_showcaseTouchLastX = x;
         s_showcaseTouchLastY = y;
         return 0;
@@ -5551,8 +5674,19 @@ static int8_t pollShowcaseSwipe()
     s_showcaseTouchTracking = false;
     const int dx = s_showcaseTouchLastX - s_showcaseTouchStartX;
     const int dy = s_showcaseTouchLastY - s_showcaseTouchStartY;
-    if (abs(dx) < 55 || abs(dx) <= abs(dy)) return 0;
-    return dx > 0 ? 1 : -1; // +1: next/right swipe, -1: back/left swipe
+    if (abs(dx) >= 55 && abs(dx) > abs(dy))
+        return dx > 0 ? 1 : -1; // +1: next/right swipe, -1: back/left swipe
+    if ((s_demoStoryPhase == DemoStoryPhase::KV_CARD ||
+         s_demoStoryPhase == DemoStoryPhase::END_CARD) &&
+        s_showcaseTouchMaxMove <= 12 &&
+        (uint32_t)(millis() - s_showcaseTouchStartMs) <= 450)
+    {
+        s_showcaseKvBrightnessIndex = (s_showcaseKvBrightnessIndex + 1) % 3;
+        M5.Display.setBrightness(SHOWCASE_KV_LEVELS[s_showcaseKvBrightnessIndex]);
+        Serial.printf("[MECHA SHOWCASE] PAGE brightness=%u\n",
+            (unsigned)SHOWCASE_KV_LEVELS[s_showcaseKvBrightnessIndex]);
+    }
+    return 0;
 }
 
 bool mecha_game_update()
@@ -5664,7 +5798,7 @@ bool mecha_game_update()
             M5.Display.drawString("操作ガイド", 14, 14);
             M5.Display.drawFastHLine(14, 39, 292, CYAN);
             static const char* const demoGuide[] = {
-                "40機を撃破せよ",
+                "20機を撃破せよ",
                 "M1ボタンで攻撃",
                 "長押しで溜め攻撃",
                 "M2ボタンでロール回避",
@@ -5737,9 +5871,11 @@ bool mecha_game_update()
         s_externalHudDirty = true;
     }
     // Menu return is intentionally isolated from gameplay buttons. Holding the
-    // upper-left corner opens a touch-only YES/NO confirmation; the upper-right
+    // upper-left corner opens a YES/NO confirmation; the upper-right
     // remains reserved for the existing settings panel.
-    if (serviceExitConfirmation()) return true;
+    const bool confirming = s_exitConfirmVisible;
+    if (serviceExitConfirmation(input.pressed)) return true;
+    if (confirming) return false;
     if (s_exitConfirmVisible) return false;
 
     const uint32_t now = millis();
@@ -5955,7 +6091,7 @@ bool mecha_game_update()
             }
             s_demoStoryPhase = DemoStoryPhase::KV_CARD;
             s_demoPhaseStartedMs = now;
-            s_demoKvLastFadeStep = 255;
+            s_demoKvLastFadeStep = -1;
             core2_glass2_context("TERMINALIS", "KEY VISUAL", "星間のTERMINALIS");
         }
         s_lastUpdateMs = now;
@@ -5986,19 +6122,23 @@ bool mecha_game_update()
     }
     if (s_storyMode && s_demoStoryPhase == DemoStoryPhase::END_CARD)
     {
+        // A local screen press belongs to brightness/swipe, not M1 exit.
+        const bool localTouch = s_showcaseMode &&
+            (s_showcaseTouchTracking || M5.Touch.getCount() > 0 ||
+             M5.BtnB.isPressed() || M5.BtnB.wasPressed());
         const int8_t swipe = s_showcaseMode ? pollShowcaseSwipe() : 0;
         if (s_showcaseMode && swipe < 0)
         {
             s_demoStoryPhase = DemoStoryPhase::KV_CARD;
             s_demoPhaseStartedMs = now;
-            s_demoKvLastFadeStep = 255;
+            s_demoKvLastFadeStep = -1;
             core2_glass2_context("TERMINALIS", "KEY VISUAL",
                 "右スワイプでプロローグQRへ");
             drawDemoKvCard(2200);
             s_lastUpdateMs = now;
             return false;
         }
-        if (input.pressed & GAME_INPUT_FIRE)
+        if ((input.pressed & GAME_INPUT_FIRE) && !localTouch)
         {
             core2_glass2_set_demo_playing(0);
             return true;
@@ -7091,3 +7231,664 @@ void mecha_game_set_autopilot(bool enabled)
     s_weaponBannerUntilMs = millis() + 700;
     Serial.printf("[MECHA AUTOPILOT] %s\n", enabled ? "ON" : "OFF");
 }
+
+#if defined(NAPETUNE_BOARD_CORES3_LITE)
+namespace
+{
+constexpr int OrbitViews = 16;
+constexpr int OrbitElevations = 5;
+constexpr float OrbitElevationStep = 0.20f;
+constexpr int OrbitSprite = 48;
+constexpr int OrbitSamples = 300;
+constexpr uint32_t OrbitBudgetUs = 33333;
+constexpr float OrbitTau = 6.283185307f;
+M5Canvas orbitFrame(&M5.Display);
+M5Canvas orbitPlayer[2];
+unsigned orbitWeapon, orbitKills;
+int orbitTargetHp;
+uint32_t orbitRespawnAt, orbitEffectUntil, orbitFlareUntil, orbitFlareReady;
+uint32_t orbitRollUntil;
+unsigned orbitEffectWeapon;
+bool orbitFlightForm;
+constexpr const char* OrbitWeaponNames[] = {"BARRAGE", "MISSILE", "BEAM", "MULTI", "P-BLADE", "FLARE"};
+
+M5Canvas orbitViews[OrbitElevations][OrbitViews];
+uint32_t orbitNextFrame, orbitLast, orbitCount, orbitPeak, orbitOver;
+uint32_t orbitDrawSum, orbitLcdSum, orbitSessionPeak;
+float orbitAngle, orbitElevation, orbitInput, orbitVerticalInput;
+bool orbitAuto, orbitTouchHeld;
+float orbitX, orbitZ, orbitAltitude;
+float orbitThrottle, orbitSpeed, orbitSteerX, orbitSteerY;
+float orbitBank;
+float orbitStickX, orbitStickY, orbitYawRate;
+struct OrbitRound {
+    float x, y, z, vx, vy, vz, life;
+    uint8_t kind;
+    bool guided;
+};
+constexpr int OrbitRoundCount = 24;
+OrbitRound orbitRounds[OrbitRoundCount];
+unsigned orbitRoundIndex;
+
+// Segment/sphere test prevents fast rounds tunnelling through the target.
+bool orbitRoundHits(float x, float y, float z, float dx, float dy, float dz)
+{
+    const float length2 = dx*dx + dy*dy + dz*dz;
+    const float t = length2 > 0 ? constrain(-(x*dx+y*dy+z*dz)/length2, 0.0f, 1.0f) : 0;
+    x += dx*t; y += dy*t; z += dz*t;
+    return x*x+y*y+z*z <= 9.0f;
+}
+
+uint32_t orbitNextShot, orbitFlashUntil, orbitHitUntil, orbitShots, orbitHits;
+bool orbitFirePending;
+uint32_t orbitPreviousFrame;
+
+void orbitDamage(int damage, uint32_t now) {
+    if (orbitTargetHp <= 0) return;
+    ++orbitHits;
+    orbitTargetHp = max(0, orbitTargetHp-damage);
+    orbitHitUntil = now+200;
+    if (orbitTargetHp == 0) {
+        ++orbitKills;
+        orbitRespawnAt = now+3000;
+    }
+}
+
+
+void orbitBakeView(M5Canvas& view, int index, float elevation)
+{
+    const float heading = index * OrbitTau / OrbitViews;
+    const float c = cosf(heading), s = sinf(heading);
+    const float pitchCos = cosf(elevation), pitchSin = sinf(elevation);
+    constexpr uint16_t transparent = MECHA_HYBRID_BODY_TRANSPARENT;
+    view.fillScreen(transparent);
+    int8_t depth[OrbitSprite * OrbitSprite];
+    memset(depth, -127, sizeof(depth));
+    // Extrude the existing rival silhouette. Chest and legs have different
+    // thicknesses, and panel lights are visible only on the relevant face.
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 24 && BOSS_PIXEL_ROWS[y][x]; ++x)
+        {
+            const char pixel = BOSS_PIXEL_ROWS[y][x];
+            if (pixel == '.') continue;
+            const int half = y < 12 ? 4 : 2;
+            for (int z = -half; z <= half; ++z)
+            {
+                const float u = x - 9.5f;
+                const int px = 24 + lroundf((u * c + z * s) * 1.55f);
+                const float forward = -u * s + z * c;
+                const float down = y - 15.5f;
+                const int py = 21 + lroundf(down * pitchCos + forward * pitchSin);
+                const int near = lroundf((forward * pitchCos - down * pitchSin) * 5.0f);
+                uint16_t color = bossPixelColor(pixel);
+                if ((pixel == 'R' || pixel == 'C' || pixel == 'W') && z != half)
+                    color = 0xC618;
+                if (z != half && pixel != 'K') color = (color >> 1) & 0x7BEF;
+                if (pixel == 'O' && z != -half) color = 0x2928;
+                for (int dx = 0; dx < 2; ++dx)
+                {
+                    if (px + dx < 0 || px + dx >= OrbitSprite ||
+                        py < 0 || py >= OrbitSprite) continue;
+                    int8_t& previous = depth[py * OrbitSprite + px + dx];
+                    if (near < previous) continue;
+                    previous = near;
+                    view.drawPixel(px + dx, py, color);
+                }
+            }
+        }
+}
+
+void orbitRelease()
+{
+    orbitFrame.deleteSprite();
+    for (auto& sprite : orbitPlayer) sprite.deleteSprite();
+    for (auto& row : orbitViews)
+        for (auto& view : row) view.deleteSprite();
+}
+
+void orbitDraw(uint32_t now)
+{
+    const float c = cosf(orbitAngle), s = sinf(orbitAngle);
+    const float distance = sqrtf(orbitX*orbitX + orbitZ*orbitZ);
+    float bearing = atan2f(orbitX, -orbitZ);
+    if (bearing < 0) bearing += OrbitTau;
+    const int view = (int)lroundf(bearing * OrbitViews / OrbitTau) % OrbitViews;
+    const float relativeElevation = atan2f(orbitAltitude, max(1.0f, distance));
+    const int elevationIndex = constrain(
+        (int)lroundf(relativeElevation / OrbitElevationStep) + OrbitElevations / 2,
+        0, OrbitElevations - 1);
+    const int horizon = 100 + lroundf(orbitElevation * 104.0f);
+    orbitFrame.fillScreen(0x0022);
+    for (int i = 0; i < 52; ++i)
+    {
+        const int x = (i * 73 + W + lroundf(s * 43 + c * 21)) % W;
+        orbitFrame.drawPixel(x, 12 + (i * 37) % 83, i % 5 ? 0x3371 : 0x9E7A);
+    }
+    // Fixed world ground at y=-30. Project from the same camera position
+    // and orientation as the enemy, so translation and altitude are visible.
+    const float pitchCos = cosf(orbitElevation), pitchSin = sinf(orbitElevation);
+    auto groundPoint = [&](float wx, float wz, int& px, int& py) -> bool {
+        const float dx = wx - orbitX, dz = wz - orbitZ;
+        const float horizontal = dx * c - dz * s;
+        const float forward = dx * s + dz * c;
+        const float height = -30.0f - orbitAltitude;
+        const float depth = forward * pitchCos + height * pitchSin;
+        if (depth < 2.0f) return false;
+        const float up = height * pitchCos - forward * pitchSin;
+        const float screenX = horizontal * 145.0f / depth;
+        const float screenY = -up * 145.0f / depth;
+        px = CX + lroundf(screenX * cosf(orbitSteerX) + screenY * sinf(orbitSteerX));
+        py = 88 + lroundf(-screenX * sinf(orbitSteerX) + screenY * cosf(orbitSteerX));
+        return true;
+    };
+    const int groundHorizon = constrain(88 + lroundf(tanf(orbitElevation) * 145), 0, H);
+    for (int x = 0; x < W; ++x)
+    {
+        const int top = constrain((int)lroundf(88 +
+            (groundHorizon - 88) / cosf(orbitSteerX) -
+            (x - CX) * tanf(orbitSteerX)), 0, H);
+        orbitFrame.drawFastVLine(x, top, H - top, 0x0843);
+    }
+    const int baseX = (int)floorf(orbitX / 12.0f);
+    const int baseZ = (int)floorf(orbitZ / 12.0f);
+    for (int gz = baseZ - 10; gz <= baseZ + 10; ++gz)
+        for (int gx = baseX - 10; gx <= baseX + 10; ++gx)
+        {
+            int ax, ay, bx, by;
+            const float wx = gx * 12.0f, wz = gz * 12.0f;
+            if (!groundPoint(wx, wz, ax, ay)) continue;
+            if (groundPoint(wx + 12, wz, bx, by))
+                orbitFrame.drawLine(ax, ay, bx, by, 0x19E8);
+            if (groundPoint(wx, wz + 12, bx, by))
+                orbitFrame.drawLine(ax, ay, bx, by, 0x19E8);
+            if (gx % 3 == 0 && gz % 3 == 0 && ax >= 0 && ax < W && ay >= 0 && ay < 170)
+                orbitFrame.fillRect(ax - 2, ay - 2, 4, 4, 0x7BEF);
+        }
+
+    const float right = -orbitX * c + orbitZ * s;
+    const float forward = -orbitX * s - orbitZ * c;
+    const float up = -orbitAltitude * cosf(orbitElevation) - forward * sinf(orbitElevation);
+    const float depth = forward * cosf(orbitElevation) - orbitAltitude * sinf(orbitElevation);
+    if (depth > 2.0f)
+    {
+        const float sx = right * 145.0f / depth, sy = -up * 145.0f / depth;
+        const int tx = CX + lroundf(sx * cosf(orbitSteerX) + sy * sinf(orbitSteerX));
+        const int ty = 88 + lroundf(-sx * sinf(orbitSteerX) + sy * cosf(orbitSteerX));
+        if (tx > -64 && tx < W + 64 && ty > -64 && ty < H + 64)
+        {
+            const float scale = constrain(28.0f / depth, 0.25f, 2.0f);
+            auto& sprite = orbitViews[elevationIndex][view];
+            sprite.setPivot(OrbitSprite / 2, OrbitSprite / 2);
+            if (orbitTargetHp > 0) {
+                sprite.pushRotateZoom(&orbitFrame, tx, ty, -orbitSteerX * 57.29578f, scale, scale,
+                                      MECHA_HYBRID_BODY_TRANSPARENT);
+                orbitFrame.drawRect(tx-14, ty-22, 28, 3, RED);
+                orbitFrame.fillRect(tx-13, ty-21, orbitTargetHp*26/12, 1, GREEN);
+                if ((int32_t)(orbitHitUntil-now)>0) {
+                    orbitFrame.drawCircle(tx, ty, 12, YELLOW);
+                    for (int k=0; k<6; ++k) {
+                        float a=k*OrbitTau/6;
+                        orbitFrame.drawLine(tx+lroundf(cosf(a)*15),ty+lroundf(sinf(a)*15),
+                                            tx+lroundf(cosf(a)*21),ty+lroundf(sinf(a)*21),ORANGE);
+                    }
+                }
+            } else if ((int32_t)(orbitRespawnAt-now)>2100) {
+                const int r=8+(900-(int32_t)(orbitRespawnAt-now-2100))/35;
+                orbitFrame.drawCircle(tx,ty,r,ORANGE);
+                orbitFrame.drawCircle(tx,ty,max(2,r-5),YELLOW);
+                const float age=(3000-(int32_t)(orbitRespawnAt-now))*0.001f;
+                for (int k=0;k<12;++k) {
+                    const float angle=k*2.39996f;
+                    const float spread=age*(18+k*2);
+                    const int x=tx+lroundf(cosf(angle)*spread);
+                    const int y=ty+lroundf(sinf(angle)*spread+age*age*12);
+                    orbitFrame.fillRect(x,y,2,2,k%3 ? ORANGE : WHITE);
+                }
+                if (age<0.15f) orbitFrame.fillCircle(tx,ty,6,WHITE);
+            }
+        }
+    }
+    // Short world-space trails, projected using the same camera as the target.
+    auto roundPoint = [&](float x, float y, float z, int& px, int& py) {
+        x -= orbitX; y -= orbitAltitude; z -= orbitZ;
+        const float f = x*s + z*c;
+        const float d = f*pitchCos + y*pitchSin;
+        if (d < 2.0f) return false;
+        const float sx = (x*c-z*s)*145.0f/d;
+        const float sy = -(y*pitchCos-f*pitchSin)*145.0f/d;
+        px = CX + lroundf(sx*cosf(orbitSteerX)+sy*sinf(orbitSteerX));
+        py = 88 + lroundf(-sx*sinf(orbitSteerX)+sy*cosf(orbitSteerX));
+        return px >= -W && px <= 2*W && py >= -H && py <= 2*H;
+    };
+    for (const auto& shot : orbitRounds) {
+        if (shot.life <= 0) continue;
+        int ax, ay, bx, by;
+        if (roundPoint(shot.x, shot.y, shot.z, ax, ay) &&
+            roundPoint(shot.x-shot.vx*0.025f, shot.y-shot.vy*0.025f,
+                       shot.z-shot.vz*0.025f, bx, by)) {
+            orbitFrame.drawLine(bx, by, ax, ay, shot.kind ? ORANGE : CYAN);
+            if (shot.kind) orbitFrame.fillCircle(ax,ay,2,WHITE);
+            orbitFrame.drawPixel(ax, ay, WHITE);
+        }
+    }
+    orbitFrame.drawCircle(CX + lroundf(orbitStickX*32),
+                          88 - lroundf(orbitStickY*24), 3, GREEN);
+    if ((int32_t)(orbitHitUntil - now) > 0)
+    {
+        orbitFrame.drawCircle(CX, 88, 11, YELLOW);
+        orbitFrame.setCursor(CX - 9, 105);
+        orbitFrame.print("HIT");
+    }
+    orbitFrame.setCursor(5, 157);
+    orbitFrame.printf("HIT %lu KILL %u", (unsigned long)orbitHits, orbitKills);
+    orbitFrame.drawRect(5,137,91,16,CYAN);
+    orbitFrame.setCursor(9,141);
+    orbitFrame.print(OrbitWeaponNames[orbitWeapon]);
+    if (orbitWeapon==1 || orbitWeapon==3) {
+        const float r=sqrtf(orbitX*orbitX+orbitAltitude*orbitAltitude+orbitZ*orbitZ);
+        orbitFrame.setCursor(5,126);
+        orbitFrame.print(orbitTargetHp>0 && depth/max(0.1f,r)>0.70f && r<120 ? "LOCK" : "NO LOCK");
+    }
+    orbitFrame.drawRect(196,142,55,18,CYAN);
+    orbitFrame.setCursor(201,147);
+    orbitFrame.print(orbitFlightForm ? "FLIGHT" : "MECHA");
+    orbitFrame.drawRect(196, 110, 55, 27, CYAN);
+    orbitFrame.setCursor(211, 120);
+    orbitFrame.print("FIRE");
+    orbitFrame.drawLine(CX - 5, 88, CX + 5, 88, CYAN);
+    orbitFrame.drawLine(CX, 83, CX, 93, CYAN);
+    orbitFrame.drawRect(192, 6, 58, 55, CYAN);
+    constexpr int mx = 221, my = 34;
+    orbitFrame.fillCircle(mx, my, 2, WHITE);
+    orbitFrame.drawLine(mx, my, mx + lroundf(s*7), my - lroundf(c*7), CYAN);
+    orbitFrame.fillCircle(mx + constrain(lroundf(-orbitX * 0.4f), -24L, 24L),
+                         my + constrain(lroundf(orbitZ * 0.4f), -23L, 23L), 2, ORANGE);
+    orbitFrame.setTextColor(CYAN);
+    orbitFrame.setCursor(5, 50);
+    orbitFrame.printf("SPD %.0f  THR %.0f%%", orbitSpeed * 30, orbitThrottle);
+    const float targetBearing = atan2f(-orbitX, -orbitZ);
+    const float relativeBearing = atan2f(sinf(targetBearing - orbitAngle),
+                                        cosf(targetBearing - orbitAngle));
+    orbitFrame.setCursor(5, 62);
+    orbitFrame.printf("TARGET %s %03d DEG", relativeBearing < 0 ? "L" : "R",
+                      (int)fabsf(relativeBearing * 57.29578f));
+    // Original Napetune artwork, with live exhaust and weapon effects.
+    float rollVisual=orbitSteerX*12.0f;
+    if ((int32_t)(orbitRollUntil-now)>0)
+        rollVisual += (1.0f-(orbitRollUntil-now)/650.0f)*360.0f;
+    // Pitch changes the rear silhouette, nose position and projected wing
+    // depth together. Original sprite art supplies the hull; live geometry
+    // supplies attitude cues without replacing the character design.
+    const float pitch=orbitElevation;
+    const float bank=rollVisual*0.017453293f;
+    const float bc=cosf(bank), bs=sinf(bank);
+    const int shipY=143+lroundf(pitch*18);
+    auto hullPoint=[&](float x,float y,int& px,int& py) {
+        px=CX+lroundf(x*bc-y*bs);
+        py=shipY+lroundf(x*bs+y*bc);
+    };
+    const int plume=8+(int)(orbitSpeed*0.65f)+(now/35)%5;
+    for (int side=-1;side<=1;side+=2) {
+        int ax,ay,bx,by,tx,ty;
+        hullPoint(side*8-3,10,ax,ay); hullPoint(side*8+3,10,bx,by);
+        hullPoint(side*8,10+plume,tx,ty);
+        orbitFrame.fillTriangle(ax,ay,bx,by,tx,ty,0x245F);
+        hullPoint(side*8-1,10,ax,ay); hullPoint(side*8+1,10,bx,by);
+        hullPoint(side*8,10+plume*.7f,tx,ty);
+        orbitFrame.fillTriangle(ax,ay,bx,by,tx,ty,CYAN);
+        orbitFrame.drawLine(ax,ay,tx,ty,WHITE);
+    }
+    orbitPlayer[orbitFlightForm ? 1 : 0].pushRotateZoom(&orbitFrame,CX,shipY,
+        rollVisual,0.86f,0.70f+pitch*0.40f,MECHA_HYBRID_BODY_TRANSPARENT);
+    int noseX,noseY,leftX,leftY,rightX,rightY;
+    hullPoint(0,-25-pitch*35,noseX,noseY);
+    hullPoint(-7,-9,leftX,leftY); hullPoint(7,-9,rightX,rightY);
+    if (orbitFlightForm) {
+        orbitFrame.fillTriangle(noseX,noseY,leftX,leftY,rightX,rightY,0x4208);
+        orbitFrame.drawLine(leftX,leftY,noseX,noseY,0xBDF7);
+        orbitFrame.drawLine(rightX,rightY,noseX,noseY,CYAN);
+        orbitFrame.drawLine(CX,shipY-9,noseX,noseY,WHITE);
+    }
+    // Wingtip trails follow bank and lengthen with speed.
+    for (int side=-1;side<=1;side+=2) {
+        int x,y,tx,ty;
+        hullPoint(side*19,-4,x,y);
+        hullPoint(side*21,8+orbitSpeed,tx,ty);
+        orbitFrame.drawLine(x,y,tx,ty,0x3371);
+        orbitFrame.drawPixel(x,y,CYAN);
+    }
+    // Pitch ladder makes the attitude explicit even when ground is offscreen.
+    for (int deg=-20;deg<=20;deg+=10) {
+        const int y=88+lroundf((pitch-deg*0.017453293f)*110);
+        if (y<80 || y>125) continue;
+        orbitFrame.drawFastHLine(CX-27,y,10,0x5C92);
+        orbitFrame.drawFastHLine(CX+18,y,10,0x5C92);
+    }
+    if ((int32_t)(orbitEffectUntil-now)>0) {
+        if (orbitEffectWeapon==2) {
+            for (int offset=-2;offset<=2;++offset)
+                orbitFrame.drawLine(CX-13+offset,140,CX+offset,88,offset ? 0x245F : WHITE);
+            orbitFrame.drawLine(CX-13,140,CX,88,CYAN);
+            orbitFrame.drawLine(CX+13,140,CX,88,WHITE);
+            orbitFrame.drawCircle(CX,88,7,CYAN);
+        } else if (orbitEffectWeapon==4) {
+            orbitFrame.drawLine(CX-30,126,CX+25,89,CYAN);
+            orbitFrame.drawLine(CX-25,129,CX+30,92,WHITE);
+        } else {
+            orbitFrame.fillCircle(CX+((orbitShots&1)?-16:16),132,3,YELLOW);
+        }
+    }
+    if ((int32_t)(orbitFlareUntil-now)>0) {
+        const float age=1.0f-(orbitFlareUntil-now)/700.0f;
+        for (int i=0;i<8;++i) {
+            const float a=i*OrbitTau/8;
+            orbitFrame.fillCircle(CX+lroundf(cosf(a)*(12+age*46)),
+                                  146+lroundf(sinf(a)*age*22),2,YELLOW);
+        }
+    }
+    orbitFrame.setCursor(5, 74);
+    orbitFrame.printf("BANK %+.0f  TAP SIGHT:RESET", orbitSteerX * 57.29578f);
+    // Screen-edge cue remains visible even when the enemy passes behind.
+    if (orbitTargetHp>0 && (depth<=2 || fabsf(relativeBearing)>0.40f)) {
+        const int arrowX=relativeBearing<0 ? 12 : W-13;
+        const int dir=relativeBearing<0 ? -1 : 1;
+        orbitFrame.fillTriangle(arrowX,95,arrowX-dir*8,89,arrowX-dir*8,101,ORANGE);
+    }
+    orbitFrame.setCursor(5,87);
+    orbitFrame.print(orbitTargetHp<=0 ? "DESTROYED / RESPAWN" :
+                     orbitAltitude>4 ? "TARGET BELOW" : orbitAltitude< -4 ? "TARGET ABOVE" : "TARGET LEVEL");
+    orbitFrame.setCursor(5, 39);
+    orbitFrame.printf("RANGE %.0f  AGL %.0f", distance, orbitAltitude + 30.0f);
+    if (depth <= 2.0f)
+    {
+        orbitFrame.setCursor(80, 145);
+        orbitFrame.print("TARGET BEHIND");
+    }
+    orbitFrame.setTextDatum(top_left);
+    orbitFrame.setTextSize(1);
+    orbitFrame.setTextColor(CYAN);
+    orbitFrame.setCursor(5, 5);
+    orbitFrame.printf("ORBIT TEST / VIEW %02d", view);
+    orbitFrame.setCursor(5, 16);
+    orbitFrame.printf("LAST %lu us / MAX %lu us",
+                      (unsigned long)orbitLast, (unsigned long)orbitSessionPeak);
+    orbitFrame.setCursor(5, 27);
+    orbitFrame.printf("ELEV %+d DEG", (int)lroundf(orbitElevation * 57.29578f));
+    orbitFrame.setCursor(5, 176);
+    orbitFrame.print("< LEFT");
+    orbitFrame.setCursor(85, 176);
+    orbitFrame.print("THR -/+");
+    orbitFrame.setCursor(150, 176);
+    orbitFrame.print("RIGHT >");
+    orbitFrame.setCursor(207, 176);
+    orbitFrame.print("MENU");
+}
+}
+
+bool mecha_orbit_test_begin()
+{
+    orbitFrame.setColorDepth(16);
+    orbitFrame.setPsram(false);
+    if (!orbitFrame.createSprite(W, H))
+    {
+        Serial.println("[ORBIT PERF] frame allocation failed");
+        return false;
+    }
+    for (int i=0; i<2; ++i) {
+        auto& sprite=orbitPlayer[i];
+        sprite.setColorDepth(16);
+        sprite.setPsram(true);
+        if (!sprite.createSprite(48,64)) { orbitRelease(); return false; }
+        sprite.setSwapBytes(true);
+        sprite.pushImage(0,0,48,64,i ? MECHA_HYBRID_FLIGHT : MECHA_HYBRID_BODY);
+        sprite.setSwapBytes(false);
+        sprite.setPivot(24,40);
+    }
+    for (int e = 0; e < OrbitElevations; ++e)
+    {
+        const float elevation = (e - OrbitElevations / 2) * OrbitElevationStep;
+        for (int i = 0; i < OrbitViews; ++i)
+        {
+            auto& view = orbitViews[e][i];
+            view.setColorDepth(16);
+            view.setPsram(true);
+            if (!view.createSprite(OrbitSprite, OrbitSprite))
+            {
+                orbitRelease();
+                Serial.println("[ORBIT PERF] view allocation failed");
+                return false;
+            }
+            orbitBakeView(view, i, elevation);
+        }
+        delay(1);
+    }
+    orbitAngle = orbitElevation = orbitInput = orbitVerticalInput = 0;
+    orbitX = orbitAltitude = 0;
+    orbitZ = -50;
+    orbitPreviousFrame = micros();
+    orbitAuto = true;
+    orbitThrottle = 60;
+    orbitSpeed = 9;
+    orbitWeapon=orbitKills=0;
+    orbitTargetHp=12;
+    orbitRespawnAt=orbitEffectUntil=orbitFlareUntil=orbitFlareReady=orbitRollUntil=0;
+    orbitEffectWeapon=0;
+    orbitFlightForm=true;
+    orbitSteerX = orbitSteerY = orbitBank = 0;
+    orbitStickX = orbitStickY = orbitYawRate = 0;
+    memset(orbitRounds, 0, sizeof(orbitRounds));
+    orbitRoundIndex = 0;
+    orbitNextShot = orbitFlashUntil = orbitHitUntil = orbitShots = orbitHits = 0;
+    orbitFirePending = false;
+    orbitTouchHeld = false;
+    orbitLast = orbitCount = orbitPeak = orbitOver = 0;
+    orbitDrawSum = orbitLcdSum = orbitSessionPeak = 0;
+    orbitNextFrame = micros();
+    game_input_clear_nape();
+    core2_glass2_context("GAMING", "ORBIT TEST", "敵機の周囲を旋回します");
+    return true;
+}
+
+bool mecha_orbit_test_update()
+{
+    GameInputState input = {};
+    game_input_poll(&input);
+    if (core2_config_is_active()) { core2_config_render(); return false; }
+    if (input.pressed & Ete::ExitMask) {
+        orbitRelease();
+        game_input_clear_nape();
+        return true;
+    }
+    orbitInput = constrain(orbitInput + input.aim_x * 0.0025f, -0.20f, 0.20f);
+    orbitVerticalInput = constrain(
+        orbitVerticalInput - input.aim_y * 0.0025f, -0.12f, 0.12f);
+    if (input.wheel) {
+        orbitWeapon=(orbitWeapon+6+(input.wheel>0 ? 1 : -1))%6;
+        orbitNextShot=millis();
+    }
+    if (input.pressed & GAME_INPUT_RUN) orbitFlightForm=!orbitFlightForm;
+    if (input.pressed & GAME_INPUT_USE) orbitRollUntil=millis()+650;
+    if ((input.pressed & GAME_INPUT_FLARE) && (int32_t)(millis()-orbitFlareReady)>=0) {
+        orbitFlareUntil=millis()+700;
+        orbitFlareReady=millis()+1000;
+    }
+    if (input.pressed & GAME_INPUT_FORWARD) orbitThrottle=min(100.0f,orbitThrottle+3);
+    if (input.pressed & GAME_INPUT_BACKWARD) orbitThrottle=max(20.0f,orbitThrottle-3);
+    const auto touch = M5.Touch.getDetail();
+    const bool down = M5.Touch.getCount() && touch.isPressed();
+    const bool controls = down && touch.y >= 190;
+    if (down && !orbitTouchHeld) {
+        if (touch.x>=37 && touch.x<=128 && touch.y>=161 && touch.y<177) {
+            orbitWeapon=(orbitWeapon+1)%6;
+            orbitNextShot=millis();
+        }
+        if (touch.x>=228 && touch.x<=283 && touch.y>=166 && touch.y<184)
+            orbitFlightForm=!orbitFlightForm;
+    }
+    if ((input.pressed & Ete::CenterMask) || (down && !orbitTouchHeld && touch.x >= 135 && touch.x <= 185 &&
+        touch.y >= 95 && touch.y <= 125))
+    {
+        orbitStickX = orbitStickY = 0;
+        orbitInput = orbitVerticalInput = 0;
+    }
+    if (controls && !orbitTouchHeld)
+    {
+        if (touch.x >= 235)
+        {
+            orbitRelease();
+            game_input_clear_nape();
+            return true;
+        }
+        if (touch.x >= 110 && touch.x < 180)
+            orbitThrottle = constrain(orbitThrottle + (touch.x < 145 ? -10.0f : 10.0f),
+                                      20.0f, 100.0f);
+    }
+    const bool fireTouch = down && touch.x >= 228 && touch.x <= 283 &&
+                           touch.y >= 134 && touch.y <= 161;
+    if (fireTouch || ((input.buttons | input.pressed) & GAME_INPUT_FIRE))
+        orbitFirePending = true;
+    orbitTouchHeld = down;
+    const uint32_t start = micros();
+    if ((int32_t)(start - orbitNextFrame) < 0) return false;
+    const float dt = min((start - orbitPreviousFrame) * 0.000001f, 0.10f);
+    orbitPreviousFrame = start;
+    orbitNextFrame = start + OrbitBudgetUs;
+    float turn = orbitInput;
+    orbitInput = 0;
+    if (controls && touch.x < 110) turn -= 1.26f * dt;
+    else if (controls && touch.x >= 180 && touch.x < 235) turn += 1.26f * dt;
+
+    float vertical = orbitVerticalInput;
+    orbitVerticalInput = 0;
+    if (down && touch.x >= 110 && touch.x < 180)
+    {
+        if (touch.y >= 45 && touch.y < 90) vertical += 0.54f * dt;
+        else if (touch.y >= 130 && touch.y < 155) vertical -= 0.54f * dt;
+    }
+    constexpr float maxElevation = (OrbitElevations / 2) * OrbitElevationStep;
+    // A persistent virtual stick gives a sustained turn without repeated
+    // trackball motion. Near centre is neutral; response grows gradually.
+    orbitStickX = constrain(orbitStickX + turn*1.5f, -1.0f, 1.0f);
+    orbitStickY = constrain(orbitStickY + vertical*1.8f, -1.0f, 1.0f);
+    auto stickResponse = [](float v) {
+        const float a = max(0.0f, (fabsf(v)-0.08f)/0.92f);
+        return (v < 0 ? -1.0f : 1.0f)*a*a;
+    };
+    // More authority at the edge, gentle near centre. Lower speed in a hard
+    // turn reduces turn radius without automatically steering at the target.
+    const float wantYaw = stickResponse(orbitStickX)*1.05f;
+    orbitYawRate += (wantYaw-orbitYawRate)*(1.0f-expf(-dt*2.6f));
+    orbitBank = orbitYawRate/1.05f*0.85f;
+    orbitSteerX += (orbitBank-orbitSteerX)*(1.0f-expf(-dt*5.0f));
+    orbitSteerY += (stickResponse(orbitStickY)*0.45f-orbitSteerY)*
+                   (1.0f-expf(-dt*3.0f));
+    orbitElevation = constrain(orbitElevation+orbitSteerY*dt, -maxElevation, maxElevation);
+    orbitAngle += orbitYawRate*dt;
+    const int throttleHeld=((input.buttons & GAME_INPUT_FORWARD)?1:0)-
+                           ((input.buttons & GAME_INPUT_BACKWARD)?1:0);
+    orbitThrottle=constrain(orbitThrottle+throttleHeld*25.0f*dt,20.0f,100.0f);
+    const float turnBrake=1.0f-0.35f*fabsf(orbitYawRate)/1.05f;
+    orbitSpeed += ((3.0f+orbitThrottle*0.10f)*turnBrake-orbitSpeed)*
+                  (1.0f-expf(-dt*2.0f));
+    if (orbitAngle < 0) orbitAngle += OrbitTau;
+    if (orbitAngle >= OrbitTau) orbitAngle -= OrbitTau;
+    if (orbitAuto)
+    {
+        orbitX += sinf(orbitAngle) * cosf(orbitElevation) * orbitSpeed * dt;
+        orbitZ += cosf(orbitAngle) * cosf(orbitElevation) * orbitSpeed * dt;
+        orbitAltitude += sinf(orbitElevation) * orbitSpeed * dt;
+    }
+    if (orbitAltitude < -27.0f)
+    {
+        orbitAltitude = -27.0f;
+        orbitElevation = max(0.0f, orbitElevation);
+        orbitSteerY = max(0.0f, orbitSteerY);
+    }
+    const uint32_t now = millis();
+    if (orbitTargetHp<=0 && (int32_t)(now-orbitRespawnAt)>=0) {
+        orbitTargetHp=12;
+        for (auto& shot : orbitRounds) shot.life=0;
+    }
+    // Advance existing rounds before spawning: the first frame starts at
+    // the muzzle, and each hit is counted only once.
+    for (auto& shot : orbitRounds) {
+        if (shot.life <= 0) continue;
+        const float step = min(dt, shot.life);
+        if (shot.guided && orbitTargetHp>0) {
+            const float range=max(0.1f,sqrtf(shot.x*shot.x+shot.y*shot.y+shot.z*shot.z));
+            const float blend=1.0f-expf(-step*2.0f);
+            const float speed=shot.kind==3 ? 42.0f : 50.0f;
+            shot.vx+=(-shot.x/range*speed-shot.vx)*blend;
+            shot.vy+=(-shot.y/range*speed-shot.vy)*blend;
+            shot.vz+=(-shot.z/range*speed-shot.vz)*blend;
+        }
+        const float dx=shot.vx*step, dy=shot.vy*step, dz=shot.vz*step;
+        if (orbitTargetHp>0 && orbitRoundHits(shot.x, shot.y, shot.z, dx, dy, dz)) {
+            shot.life=0;
+            orbitDamage(shot.kind ? 3 : 1,now);
+            continue;
+        }
+        shot.x+=dx; shot.y+=dy; shot.z+=dz;
+        shot.life-=step;
+    }
+    if (orbitFirePending && (int32_t)(now-orbitNextShot)>=0) {
+        static const uint16_t cadence[]={90,650,420,900,500,1000};
+        orbitNextShot=now+cadence[orbitWeapon];
+        orbitEffectWeapon=orbitWeapon;
+        orbitEffectUntil=now+(orbitWeapon==2 ? 160 : orbitWeapon==4 ? 220 : 55);
+        const float dx=sinf(orbitAngle)*cosf(orbitElevation);
+        const float dy=sinf(orbitElevation), dz=cosf(orbitAngle)*cosf(orbitElevation);
+        if (orbitWeapon==5) {
+            orbitFlareUntil=now+700;
+        } else if (orbitWeapon==2 || orbitWeapon==4) {
+            ++orbitShots;
+            const float range=orbitWeapon==2 ? 120.0f : 10.0f;
+            if (orbitRoundHits(orbitX,orbitAltitude,orbitZ,dx*range,dy*range,dz*range))
+                orbitDamage(orbitWeapon==2 ? 3 : 6,now);
+        } else {
+            const float targetRange=sqrtf(orbitX*orbitX+orbitAltitude*orbitAltitude+orbitZ*orbitZ);
+            const float facing=-(orbitX*dx+orbitAltitude*dy+orbitZ*dz)/max(0.1f,targetRange);
+            // Missile acquisition cone: no homing towards an unseen rear target.
+            const bool locked=orbitTargetHp>0 && facing>0.70f && targetRange<120;
+            const int count=orbitWeapon==3 ? 3 : 1;
+            for (int i=0;i<count;++i) {
+                const float side=count==3 ? (i-1)*1.8f : ((orbitShots&1)?0.6f:-0.6f);
+                ++orbitShots;
+                auto& shot=orbitRounds[orbitRoundIndex++ % OrbitRoundCount];
+                const float rx=cosf(orbitAngle),rz=-sinf(orbitAngle);
+                const float speed=orbitWeapon==0 ? 80.0f : 38.0f;
+                shot.x=orbitX+dx+side*rx; shot.y=orbitAltitude+dy; shot.z=orbitZ+dz+side*rz;
+                shot.vx=dx*(speed+orbitSpeed)-side*rx*speed/45.0f;
+                shot.vy=dy*(speed+orbitSpeed);
+                shot.vz=dz*(speed+orbitSpeed)-side*rz*speed/45.0f;
+                shot.kind=orbitWeapon;
+                shot.guided=locked && orbitWeapon!=0;
+                shot.life=orbitWeapon==0 ? 1.5f : 3.0f;
+            }
+        }
+    }
+    orbitFirePending = false;
+    orbitDraw(now);
+    const uint32_t drawn = micros();
+    napetune_lcd_acquire();
+    orbitFrame.pushSprite(VIEW_X, VIEW_Y);
+    M5.Display.waitDMA();
+    napetune_lcd_release();
+    const uint32_t end = micros();
+    orbitLast = end - start;
+    orbitPeak = max(orbitLast, orbitPeak);
+    orbitSessionPeak = max(orbitLast, orbitSessionPeak);
+    orbitDrawSum += drawn - start;
+    orbitLcdSum += end - drawn;
+    if (orbitLast > OrbitBudgetUs) ++orbitOver;
+    if (++orbitCount == OrbitSamples)
+    {
+        Serial.printf("[ORBIT PERF] draw_avg=%lu lcd_wait_avg=%lu max=%lu over=%lu/%d us\n",
+            (unsigned long)(orbitDrawSum / orbitCount),
+            (unsigned long)(orbitLcdSum / orbitCount),
+            (unsigned long)orbitPeak, (unsigned long)orbitOver, OrbitSamples);
+        orbitCount = orbitDrawSum = orbitLcdSum = orbitPeak = orbitOver = 0;
+    }
+    return false;
+}
+#endif

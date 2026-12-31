@@ -10,3 +10,8 @@ bool mecha_game_get_hybrid_render();
 void mecha_game_set_hybrid_render(bool enabled);
 bool mecha_game_get_autopilot();
 void mecha_game_set_autopilot(bool enabled);
+
+#if defined(NAPETUNE_BOARD_CORES3_LITE)
+bool mecha_orbit_test_begin();
+bool mecha_orbit_test_update();
+#endif

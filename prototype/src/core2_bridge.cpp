@@ -1,5 +1,6 @@
 // Software logic: MIT. Embedded creative content: see CONTENT_LICENSE.md and CONTENT_MANIFEST.json.
 #include <Arduino.h>
+#include "ete_keys.h"
 #include <M5UnitGLASS2.h>
 #include <M5Unified.h>
 #include <SD.h>
@@ -20,8 +21,11 @@ static bool s_sdReady = false;
 static volatile bool s_configActive = false;
 static volatile bool s_configDirty = false;
 static volatile uint8_t s_targetLayer = 7;
-static volatile uint8_t s_configPage = 0;
-static volatile uint8_t s_configSelection = 0;
+namespace ConfigUI {
+struct Guide { char lines[5][22]; };
+static Guide guide;
+static portMUX_TYPE guideMux=portMUX_INITIALIZER_UNLOCKED;
+}
 static volatile uint8_t s_configNapeButtons = 0;
 static Preferences s_configStore;
 static bool s_configStoreReady = false;
@@ -29,6 +33,16 @@ static volatile bool s_configSavePending = false;
 static volatile uint32_t s_configChangedMs = 0;
 static volatile bool s_reticleEnabled = true;
 
+// Latest radar snapshot, shared between the game and GLASS2 renderer.
+struct FreeRadar { int active, right, forward, range, altitude, alive, headingDeg, aspect; uint32_t stamp; };
+static FreeRadar s_freeRadar = {};
+static portMUX_TYPE s_freeRadarMux = portMUX_INITIALIZER_UNLOCKED;
+extern "C" void core2_glass2_free_radar(int active,int right,int forward,int range,int altitude,int alive,int headingDeg,int aspect) {
+    FreeRadar next={active,right,forward,range,altitude,alive,headingDeg,aspect,millis()};
+    portENTER_CRITICAL(&s_freeRadarMux);
+    s_freeRadar=next;
+    portEXIT_CRITICAL(&s_freeRadarMux);
+}
 static M5UnitGLASS2* s_glass2 = nullptr;
 static M5Canvas* s_glass2Canvas = nullptr;
 static bool s_glass2Ready = false;
@@ -606,8 +620,43 @@ static void glass2DrawSpeakerIcon(M5Canvas& g, int x, int y, const char* speaker
     }
 }
 
+#if defined(NAPETUNE_BOARD_CORES3_LITE)
+#include <esp32-hal-rmt.h>
+
+// TheEndZero 3.0/4.0: J9.10 = M-BUS pin 21 (GPIO6), through U4.
+static bool clearBaseLeds()
+{
+    constexpr uint8_t dataPin = 6;
+    static rmt_obj_t* tx = nullptr;
+    if (!tx)
+    {
+        pinMode(dataPin, OUTPUT);
+        digitalWrite(dataPin, LOW);
+        tx = rmtInit(dataPin, RMT_TX_MODE, RMT_MEM_64);
+        if (!tx) return false;
+        rmtSetTick(tx, 100);
+    }
+    // One continuous GRB frame for all four SK6812MINI-E footprints.
+    rmt_data_t bits[4 * 24] = {};
+    for (auto& bit : bits)
+    {
+        bit.level0 = 1;
+        bit.duration0 = 3;
+        bit.level1 = 0;
+        bit.duration1 = 9;
+    }
+    delayMicroseconds(300);
+    const bool sent = rmtWriteBlocking(tx, bits, 4 * 24);
+    delayMicroseconds(300);
+    return sent;
+}
+#endif
+
 static bool glass2Begin()
 {
+#if defined(NAPETUNE_BOARD_CORES3_LITE)
+    if (!clearBaseLeds()) Serial.println("[BASE LED] RMT unavailable before GLASS2");
+#endif
     bool found[120] = {};
     if (!M5.Ex_I2C.begin(I2C_NUM_0, napetune_board::pins.glass_sda, napetune_board::pins.glass_scl))
     {
@@ -813,12 +862,7 @@ static void glass2SaveGuideCache()
         memcpy(next.hold[layer], live.hold_key[layer], sizeof(next.hold[layer]));
     }
     portENTER_CRITICAL(&s_guideCacheMux);
-    const bool changed = next.version != s_guideCache.version ||
-        next.layer != s_guideCache.layer || next.valid != s_guideCache.valid ||
-        memcmp(next.tapValid, s_guideCache.tapValid, sizeof(next.tapValid)) != 0 ||
-        memcmp(next.keys, s_guideCache.keys, sizeof(next.keys)) != 0 ||
-        memcmp(next.tap, s_guideCache.tap, sizeof(next.tap)) != 0 ||
-        memcmp(next.hold, s_guideCache.hold, sizeof(next.hold)) != 0;
+    const bool changed = memcmp(&next, &s_guideCache, sizeof(next)) != 0;
     portEXIT_CRITICAL(&s_guideCacheMux);
     if (!changed) return;
     if (s_configStore.putBytes("guideMap", &next, sizeof(next)) != sizeof(next)) return;
@@ -834,8 +878,9 @@ static void glass2GuideSnapshot(NapeTuningSnapshot* state)
     portENTER_CRITICAL(&s_guideCacheMux);
     saved = s_guideCache;
     portEXIT_CRITICAL(&s_guideCacheMux);
-    const uint8_t layer = state->runtime_valid && state->current_layer < 8
-        ? state->current_layer : (saved.valid ? saved.layer : 7);
+    // The game requests Layer 7. The guide follows that mapping even
+    // before the receiver confirms the active layer.
+    constexpr uint8_t layer = 7;
     state->current_layer = layer;
     state->runtime_valid = true;
     if (!(state->keymap_valid_mask & (1u << layer)))
@@ -881,7 +926,8 @@ static const char* glass2GuideActionText(uint8_t action)
         case NAPE_ACTION_FIRE: return "攻撃/溜め";
         case NAPE_ACTION_USE: return "ロール";
         case NAPE_ACTION_RUN_TOGGLE: return "変形/ブースト";
-        case NAPE_ACTION_WEAPON_NEXT: return "武器切替";
+        case NAPE_ACTION_WEAPON_NEXT: return "武器送り";
+        case NAPE_ACTION_WEAPON_PREV: return "武器戻し";
         case NAPE_ACTION_GUIDE_TOGGLE: return "ガイド切替";
         case NAPE_ACTION_HUD_TOGGLE: return "HUD切替";
         case NAPE_ACTION_THROTTLE_UP: return "スロットルUP";
@@ -891,8 +937,28 @@ static const char* glass2GuideActionText(uint8_t action)
     }
 }
 
+static const char* glass2GuideKeyText(uint16_t code, char* text, size_t size)
+{
+    // Same QMK ranges as Tuning Mode. For tap/hold codes, the low byte
+    // is emitted as a keyboard key only on tap.
+    const bool modified = code >= 0x0100 && code <= 0x1FFF;
+    const bool tap = code >= 0x2000 && code <= 0x4FFF;
+    const uint8_t key = static_cast<uint8_t>(code);
+    if ((modified || tap) && key >= 0x41 && key <= 0x45)
+    {
+        snprintf(text, size, "%s%s", tap ? "T:" : "+",
+                 glass2GuideActionText(glass2GuideAction(key)));
+        return text;
+    }
+    const uint8_t action = glass2GuideAction(code);
+    if (action != 0xFF) return glass2GuideActionText(action);
+    snprintf(text, size, "KEY %04X", static_cast<unsigned>(code));
+    return text;
+}
+
 static const char* glass2PhysicalGuideAction(const NapeTuningSnapshot& state,
-                                            uint8_t physical)
+                                            uint8_t physical, bool showHold,
+                                            char* text, size_t size)
 {
     static const uint8_t columns[6] = {4, 5, 2, 3, 0, 1};
     if (physical >= 6) return "--";
@@ -905,11 +971,18 @@ static const char* glass2PhysicalGuideAction(const NapeTuningSnapshot& state,
     if ((state.tap_hold_valid[layer] & (1u << column)) &&
         (state.tap_key[layer][column] || state.hold_key[layer][column]))
     {
-        if (state.tap_key[layer][column] != state.hold_key[layer][column])
-            return "TAP/HOLD設定";
-        return glass2GuideActionText(glass2GuideAction(state.tap_key[layer][column]));
+        const uint16_t tap = state.tap_key[layer][column];
+        const uint16_t hold = state.hold_key[layer][column];
+        if (tap != hold)
+        {
+            char actionText[32];
+            snprintf(text, size, "%s%s", showHold ? "H:" : "T:",
+                     glass2GuideKeyText(showHold ? hold : tap, actionText, sizeof(actionText)));
+            return text;
+        }
+        return glass2GuideKeyText(tap, text, size);
     }
-    return glass2GuideActionText(glass2GuideAction(state.keymap[layer][column]));
+    return glass2GuideKeyText(state.keymap[layer][column], text, size);
 }
 
 static void glass2RenderFrame()
@@ -1017,7 +1090,51 @@ static void glass2RenderFrame()
     g.setTextColor(TFT_WHITE, TFT_BLACK);
     g.setTextSize(1);
     g.setTextWrap(false);
-    if (showMessage && s_glass2State)
+    FreeRadar radar;
+    portENTER_CRITICAL(&s_freeRadarMux);
+    radar=s_freeRadar;
+    portEXIT_CRITICAL(&s_freeRadarMux);
+    if (s_configActive) {
+        ConfigUI::Guide info;
+        portENTER_CRITICAL(&ConfigUI::guideMux);
+        info=ConfigUI::guide;
+        portEXIT_CRITICAL(&ConfigUI::guideMux);
+        g.setFont(&fonts::Font0);
+        for (int r=0;r<5;++r) {
+            g.setCursor(1,1+r*13);
+            g.print(info.lines[r]);
+        }
+        g.drawFastHLine(0,11,128,TFT_WHITE);
+    }
+    else if (radar.active && now-radar.stamp<1500)
+    {
+        // Heading-up: own craft at centre, forward at top. Full scale 50 units.
+        g.setFont(&fonts::Font0);
+        g.setCursor(1,0); g.print("FREE RADAR");
+        g.drawCircle(30,36,24,TFT_WHITE);
+        g.drawCircle(30,36,12,TFT_WHITE);
+        g.drawFastHLine(6,36,49,TFT_WHITE);
+        g.drawFastVLine(30,12,49,TFT_WHITE);
+        g.fillTriangle(30,32,27,39,33,39,TFT_WHITE);
+        const int extent=(int)ceilf(sqrtf((float)radar.right*radar.right+(float)radar.forward*radar.forward));
+        const float scale=18.0f/max(50,extent);
+        const int x=30+lroundf(radar.right*scale),y=36-lroundf(radar.forward*scale);
+        if(radar.alive) {
+            const float angle=radar.headingDeg*PI/180.0f;
+            const float hx=sinf(angle),hy=-cosf(angle);
+            // Hollow arrow = enemy; filled centre arrow = own craft.
+            g.fillRect(x-5,y-5,11,11,TFT_BLACK);
+            g.drawTriangle(x+lroundf(hx*5),y+lroundf(hy*5),
+                x-lroundf(hx*3+hy*3),y-lroundf(hy*3-hx*3),
+                x-lroundf(hx*3-hy*3),y-lroundf(hy*3+hx*3),TFT_WHITE);
+        }
+        g.setCursor(65,14);g.printf("R %d",radar.range);
+        g.setCursor(65,24);g.print(radar.forward>=0?"POS FWD":"POS REAR");
+        g.setCursor(65,34);g.print(radar.altitude>1?"ABOVE":radar.altitude< -1?"BELOW":"LEVEL");
+        g.setCursor(65,44);g.print(!radar.alive?"DOWN":radar.aspect>0?"E:HEAD":radar.aspect<0?"E:TAIL":"E:SIDE");
+        g.setCursor(65,54);g.print(extent>50?"FAR":"50 SCALE");
+    }
+    else if (showMessage && s_glass2State)
     {
         const bool speakerAttention = s_glass2State->speakerChangedMs &&
             now - s_glass2State->speakerChangedMs < 1200 &&
@@ -1114,7 +1231,7 @@ static void glass2RenderFrame()
             {
                 g.setFont(&fonts::Font0);
                 g.setCursor(2, 1);
-                g.print("SYSTEM/COMMS");
+                g.print(!strcmp(s_glass2ContextArea, "HANGAR") ? "HANGAR" : "SYSTEM/COMMS");
             }
             else
             {
@@ -1184,6 +1301,25 @@ static void glass2RenderFrame()
                                              "STANDBY", typed);
                 }
                 else if (s_glass2ContextActive &&
+                         !strcmp(s_glass2ContextArea, "HANGAR"))
+                {
+                    // 128x64: header 0..11, caption 14..21,
+                    // two 12px Japanese lines 27..51, controls 56..63.
+                    g.setFont(&fonts::Font0);
+                    g.setCursor(3, 14);
+                    g.print(msg.english);
+                    char lines[128] = {};
+                    strlcpy(lines, msg.japanese, sizeof(lines));
+                    char* second = strchr(lines, '\n');
+                    if (second) *second++ = '\0';
+                    g.setFont(&fonts::lgfxJapanGothic_12);
+                    glass2PrintAnchoredPrefix(g, lines,
+                        utf8CharacterCount(lines), 27, 3);
+                    if (second)
+                        glass2PrintAnchoredPrefix(g, second,
+                            utf8CharacterCount(second), 40, 3);
+                }
+                else if (s_glass2ContextActive &&
                          !strcmp(msg.english, "REACH EXIT POINT"))
                 {
                     g.setFont(&fonts::lgfxJapanGothic_12);
@@ -1241,7 +1377,8 @@ static void glass2RenderFrame()
                 !strcmp(msg.english, "UNKNOWN FINAL") &&
                 now - s_glass2MessageStartMs <
                     1800 + utf8CharacterCount(msg.japanese) * 350 + 700;
-            g.print(s_glass2ContextActive ? "CURSOR INFORMATION" :
+            g.print(s_glass2ContextActive ?
+                    (!strcmp(s_glass2ContextArea, "HANGAR") ? "BALL MOVE / M1 OK" : "CURSOR INFORMATION") :
                     (finalVoiceWaiting ? "SIGNAL..." :
                     (s_glass2DialogueActive ? "B/M1 NEXT" : "LINK ACTIVE")));
         }
@@ -1249,27 +1386,38 @@ static void glass2RenderFrame()
     else if (s_glass2DemoPlaying && !s_glass2DemoConsolePage)
     {
         // Unsigned elapsed time remains valid across millis() rollover.
-        const uint8_t page = ((uint32_t)(now - s_glass2GuideStartMs) / 5000U) % 2;
+        const uint32_t guideElapsed = now - s_glass2GuideStartMs;
+        const uint8_t page = (guideElapsed / 5000U) % 2;
+        const bool showHold = guideElapsed % 5000U >= 2500U;
         g.setFont(&fonts::Font0);
         g.setCursor(2, 1);
-        g.print("TAP:CONSOLE");
+        NapeTuningSnapshot mapping = {};
+        glass2GuideSnapshot(&mapping);
+        g.printf("TAP:CONSOLE L%u", static_cast<unsigned>(mapping.current_layer));
         g.setCursor(108, 1);
         g.printf("%u/2", page + 1);
         g.drawFastHLine(0, 10, 128, TFT_WHITE);
         g.setFont(&fonts::lgfxJapanGothic_12);
-        NapeTuningSnapshot mapping = {};
-        glass2GuideSnapshot(&mapping);
         static const char* const physicalLabels[6] = {"M1", "M2", "01", "02", "03", "04"};
         char guide[4][64] = {};
         const int rows = 4;
         for (uint8_t row = 0; row < 3; ++row)
         {
             const uint8_t physical = page * 3 + row;
+            char actionText[40];
             snprintf(guide[row], sizeof(guide[row]), "%s %s",
-                     physicalLabels[physical], glass2PhysicalGuideAction(mapping, physical));
+                     physicalLabels[physical],
+                     glass2PhysicalGuideAction(mapping, physical, showHold,
+                                               actionText, sizeof(actionText)));
         }
         snprintf(guide[3], sizeof(guide[3]), "%s",
-                 page == 0 ? "BALL 照準・高度" : "WHEEL+/- 武器切替");
+                 page == 0 ? "BALL 照準・高度" : "");
+        if (page == 1)
+        {
+            const uint8_t slot = ((uint32_t)(now - s_glass2GuideStartMs) % 5000U) < 2500U ? 0 : 1;
+            snprintf(guide[3], sizeof(guide[3]), "W%s %s", slot == 0 ? "+" : "-",
+                glass2GuideActionText(nape_game_source_get_wheel_action(slot)));
+        }
         for (int i = 0; i < rows; ++i)
         {
             g.setCursor(2, 13 + i * 12);
@@ -1438,19 +1586,52 @@ static bool isNapetuneAction(uint8_t action)
         if (candidate == action) return true;
     return false;
 }
+static constexpr uint8_t s_wheelConfigActions[] = {
+    NAPE_ACTION_OFF, NAPE_ACTION_FIRE, NAPE_ACTION_USE, NAPE_ACTION_RUN_TOGGLE,
+    NAPE_ACTION_WEAPON_NEXT, NAPE_ACTION_WEAPON_PREV, NAPE_ACTION_GUIDE_TOGGLE,
+    NAPE_ACTION_HUD_TOGGLE, NAPE_ACTION_THROTTLE_UP, NAPE_ACTION_THROTTLE_DOWN,
+    NAPE_ACTION_FLARE
+};
+static bool isWheelConfigAction(uint8_t action)
+{
+    for (uint8_t candidate : s_wheelConfigActions) if (candidate == action) return true;
+    return false;
+}
+
+uint8_t Ete::mapping[Ete::Size];
+static const char* extraActionName(uint8_t action)
+{
+    static const char* const labels[] = {
+        "OFF","FIRE","ROLL","FLARE","BOOST HOLD","THROTTLE UP","THROTTLE DOWN",
+        "LEFT","RIGHT","PITCH UP","PITCH DOWN","WEAPON NEXT","WEAPON PREV",
+        "GUIDE","HUD","GLASS PAGE","MENU","CONFIG","CENTER","RETICLE","BUTTON A","BUTTON B","BUTTON C"
+    };
+    static_assert(sizeof(labels)/sizeof(labels[0]) == Ete::Count, "Check action names");
+    return labels[action];
+}
+
+static void resetExtraKeys()
+{
+    for (unsigned i=0; i<Ete::Size; ++i) Ete::mapping[i] = Ete::bindings[i].initial;
+}
+
 static const char* configItemName(uint8_t item)
 {
+    if (item == 18) return "PC SEND (GAMING)";
+    if (item >= 19) return Ete::bindings[item-19].label;
     static const char* names[] = {
-        "M1", "M2", "F8", "F9", "F10", "F11", "F12",
+        "M1", "M2", "F8", "F9", "F10", "F11", "F12", "WHEEL+", "WHEEL-",
         "X SENSITIVITY", "Y SENSITIVITY", "BOOST POWER",
         "MECHA RENDER", "STORY/DEMO AUTO", "COMMS AUTO PAUSE",
-        "RESET DEFAULT"
+        "RESET DEFAULT", "INPUT RESYNC", "USB RECONNECT"
     };
-    return item < 14 ? names[item] : "?";
+    return item < 18 ? names[item] : "?";
 }
 
 static void resetConfigDefaults()
 {
+    resetExtraKeys();
+    Ete::sendToPc = false;
     static const uint8_t keyDefaults[5] = {
         NAPE_ACTION_GUIDE_TOGGLE, NAPE_ACTION_RUN_TOGGLE,
         NAPE_ACTION_THROTTLE_UP, NAPE_ACTION_THROTTLE_DOWN, NAPE_ACTION_FLARE
@@ -1462,6 +1643,8 @@ static void resetConfigDefaults()
     static const int tuningDefaults[9] = {100, 65, 110, 64, 16, 32, 75, 100, 100};
     for (uint8_t i = 6; i < 9; ++i)
         game_input_set_tuning(i, tuningDefaults[i]);
+    nape_game_source_set_wheel_action(0, NAPE_ACTION_WEAPON_NEXT);
+    nape_game_source_set_wheel_action(1, NAPE_ACTION_WEAPON_PREV);
     mecha_game_set_hybrid_render(true);
     mecha_game_set_autopilot(true);
     s_glass2AutoPauseEnabled = true;
@@ -1471,8 +1654,18 @@ static void resetConfigDefaults()
 
 static void loadConfig()
 {
+    resetExtraKeys();
     if (!s_configStore.begin("nape_cfg", false)) return;
     s_configStoreReady = true;
+#if defined(NAPETUNE_BOARD_CORES3_LITE)
+    Ete::sendToPc = s_configStore.getBool("pcSend", false);
+    if (s_configStore.getBytesLength("ete1") == Ete::Size) {
+        uint8_t saved[Ete::Size];
+        if (s_configStore.getBytes("ete1", saved, sizeof(saved)) == sizeof(saved))
+            for (unsigned i=0; i<Ete::Size; ++i)
+                if (saved[i] < (i<3 ? Ete::ButtonA : Ete::Count)) Ete::mapping[i] = saved[i];
+    }
+#endif
     glass2LoadGuideCache();
     if (s_configStore.getUChar("version", 0) != 1)
     {
@@ -1486,6 +1679,13 @@ static void loadConfig()
         const uint8_t fallback = i == 0 ? NAPE_ACTION_FIRE : NAPE_ACTION_USE;
         const uint8_t saved = s_configStore.getUChar(key, fallback);
         nape_game_source_set_mouse_action(i, isNapetuneAction(saved) ? saved : fallback);
+    }
+    for (uint8_t i = 0; i < 2; ++i)
+    {
+        char key[4]; snprintf(key, sizeof(key), "w%u", i);
+        const uint8_t fallback = i == 0 ? NAPE_ACTION_WEAPON_NEXT : NAPE_ACTION_WEAPON_PREV;
+        const uint8_t saved = s_configStore.getUChar(key, fallback);
+        nape_game_source_set_wheel_action(i, isWheelConfigAction(saved) ? saved : fallback);
     }
     static const uint8_t keyDefaults[5] = {
         NAPE_ACTION_GUIDE_TOGGLE, NAPE_ACTION_RUN_TOGGLE,
@@ -1542,6 +1742,7 @@ static const char* actionName(uint8_t action)
         case NAPE_ACTION_FIRE:         return "FIRE";
         case NAPE_ACTION_USE:          return "ROLL";
         case NAPE_ACTION_WEAPON_NEXT:  return "WEAPON NEXT";
+        case NAPE_ACTION_WEAPON_PREV:  return "WEAPON PREV";
         case NAPE_ACTION_FORWARD:      return "FORWARD";
         case NAPE_ACTION_BACKWARD:     return "BACKWARD";
         case NAPE_ACTION_TURN_LEFT:    return "TURN LEFT";
@@ -1553,48 +1754,6 @@ static const char* actionName(uint8_t action)
         case NAPE_ACTION_FLARE:        return "FLARE";
         default:                       return "OFF";
     }
-}
-
-static void adjustConfigItem(int direction)
-{
-    const uint8_t item = s_configSelection;
-    if (item < 7)
-    {
-        const uint8_t current = item < 2
-            ? nape_game_source_get_mouse_action(item)
-            : nape_game_source_get_key_action((item == 2 ? 4 : item - 3));
-        const int count = sizeof(s_configActions) / sizeof(s_configActions[0]);
-        int index = 0;
-        for (int i = 0; i < count; ++i)
-            if (s_configActions[i] == current) index = i;
-        const uint8_t action = s_configActions[(index + (direction > 0 ? 1 : count - 1)) % count];
-        if (item < 2) nape_game_source_set_mouse_action(item, action);
-        else nape_game_source_set_key_action((item == 2 ? 4 : item - 3), action);
-    }
-    else if (item < 10)
-        game_input_adjust_tuning(item - 1, direction > 0 ? 5 : -5);
-    else if (item == 10)
-        mecha_game_set_hybrid_render(direction > 0);
-    else if (item == 11)
-        mecha_game_set_autopilot(direction > 0);
-    else if (item == 12)
-        s_glass2AutoPauseEnabled = direction > 0;
-    else
-    {
-        if (direction > 0) resetConfigDefaults();
-        return;
-    }
-    markConfigChanged();
-}
-
-static void moveConfigSelection(int direction)
-{
-    int next = (int)s_configSelection + (direction >= 0 ? 1 : -1);
-    if (next < 0) next = 13;
-    if (next > 13) next = 0;
-    s_configSelection = (uint8_t)next;
-    s_configPage = next >= 10 ? 2 : (next >= 7 ? 1 : 0);
-    s_configDirty = true;
 }
 
 extern "C" void core2_draw_battery_indicator(void)
@@ -1626,143 +1785,28 @@ extern "C" void core2_draw_battery_indicator(void)
     if (fillW > 0) M5.Display.fillRect(x + 2, y + 2, fillW, h - 4, color);
 }
 
-static void drawConfigScreen()
-{
-    M5.Display.fillScreen(BLACK);
-    M5.Display.setTextSize(2);
-    M5.Display.setTextColor(CYAN, BLACK);
-    M5.Display.setCursor(12, 10);
-    M5.Display.print("NAPETUNE CONFIG");
-
-    M5.Display.setTextSize(1);
-    M5.Display.setTextColor(WHITE, BLACK);
-    M5.Display.fillRect(8, 32, 96, 22, s_configPage == 0 ? DARKCYAN : DARKGREY);
-    M5.Display.fillRect(112, 32, 96, 22, s_configPage == 1 ? DARKCYAN : DARKGREY);
-    M5.Display.fillRect(216, 32, 96, 22, s_configPage == 2 ? DARKCYAN : DARKGREY);
-    M5.Display.setTextColor(WHITE);
-    M5.Display.setCursor(39, 39); M5.Display.print("KEYS");
-    M5.Display.setCursor(140, 39); M5.Display.print("CONTROL");
-    M5.Display.setCursor(237, 39); M5.Display.print("OPTIONS");
-
-    const uint8_t item = s_configSelection;
-    const uint8_t first = s_configPage == 0 ? 0 : (s_configPage == 1 ? 7 : 10);
-    const uint8_t last = s_configPage == 0 ? 6 : (s_configPage == 1 ? 9 : 13);
-    const uint8_t previous = item == first ? last : item - 1;
-    const uint8_t next = item == last ? first : item + 1;
-
-    M5.Display.setTextColor(DARKGREY, BLACK);
-    M5.Display.setTextSize(1);
-    M5.Display.setCursor(20, 68);
-    M5.Display.printf("^ %s", configItemName(previous));
-
-    M5.Display.fillRect(8, 91, 304, 82, NAVY);
-    M5.Display.drawRect(8, 91, 304, 82, CYAN);
-    M5.Display.setTextSize(2);
-    M5.Display.setTextColor(YELLOW, NAVY);
-    M5.Display.setCursor(20, 103);
-    M5.Display.print(configItemName(item));
-    M5.Display.setTextColor(WHITE, NAVY);
-    M5.Display.setCursor(20, 139);
-    M5.Display.print("< ");
-    if (item < 7)
-    {
-        const uint8_t action = item < 2
-            ? nape_game_source_get_mouse_action(item)
-            : nape_game_source_get_key_action((item == 2 ? 4 : item - 3));
-        M5.Display.print(actionName(action));
-    }
-    else if (item < 10)
-        M5.Display.printf("%d%%", game_input_get_tuning(item - 1));
-    else if (item == 10)
-        M5.Display.print(mecha_game_get_hybrid_render() ? "HYBRID" : "LINE");
-    else if (item == 11)
-        M5.Display.print(mecha_game_get_autopilot() ? "ON" : "OFF");
-    else if (item == 12)
-        M5.Display.print(s_glass2AutoPauseEnabled ? "ON" : "OFF");
-    else
-        M5.Display.print("M2: RESTORE");
-    M5.Display.print(" >");
-
-    M5.Display.setTextSize(1);
-    M5.Display.setTextColor(DARKGREY, BLACK);
-    M5.Display.setCursor(20, 184);
-    M5.Display.printf("v %s", configItemName(next));
-
-    M5.Display.setTextColor(DARKGREY, BLACK);
-    M5.Display.setCursor(12, 224);
-    M5.Display.print("A:back B:next  M1:- M2:+  Hold:close");
-    core2_draw_battery_indicator();
-}
-
-extern "C" int core2_config_is_active(void)
-{
-    return s_configActive ? 1 : 0;
-}
-
-extern "C" void core2_config_toggle(void)
-{
-    s_configActive = !s_configActive;
-    s_configDirty = true;
-    if (s_configActive)
-    {
-        s_configNapeButtons = 0;
-        nape_game_source_request_orientation();
-    }
-}
-
-extern "C" void core2_config_touch(int x, int y)
-{
-    if (!s_configActive) return;
-    if (y >= 28 && y < 58)
-    {
-        s_configPage = x < 107 ? 0 : (x < 214 ? 1 : 2);
-        s_configSelection = s_configPage == 0 ? 0 : (s_configPage == 1 ? 7 : 10);
-        s_configDirty = true;
-        return;
-    }
-    // For the NapeTune sensitivity/boost rows, the whole content area is
-    // a large decrement/increment control. A/B handle item navigation.
-    if (s_configSelection >= 7 && s_configSelection < 10 && y >= 58 && y < 200)
-    {
-        adjustConfigItem(x < 160 ? -1 : 1);
-        return;
-    }
-    if (y < 100)
-    {
-        moveConfigSelection(-1);
-        return;
-    }
-    if (y >= 173)
-    {
-        moveConfigSelection(1);
-        return;
-    }
-    adjustConfigItem(x < 160 ? -1 : 1);
-}
-
-extern "C" void core2_config_nape_wheel(int steps)
-{
-    if (!s_configActive || steps == 0) return;
-    moveConfigSelection(steps > 0 ? 1 : -1);
-}
-
-extern "C" void core2_config_move(int direction)
-{
-    if (!s_configActive || direction == 0) return;
-    moveConfigSelection(direction);
-}
-
-extern "C" void core2_config_nape_buttons(uint8_t buttons)
-{
-    if (!s_configActive) return;
-    const uint8_t pressed = buttons & (uint8_t)~s_configNapeButtons;
-    s_configNapeButtons = buttons;
-    if (pressed & 0x01) adjustConfigItem(-1);
-    if (pressed & 0x02) adjustConfigItem(1);
-}
+#include "config_ui.inc"
 
 extern "C" void core2_config_service(void)
 {
+    if (s_configActive) {
+        ConfigUI::event(ConfigUI::take());
+        if (ConfigUI::screen==ConfigUI::Scan && millis()-ConfigUI::scanStart>=15000)
+            ConfigUI::event(ConfigUI::Back);
+    }
+    static auto lastPcState = Ete::PcState::Offline;
+    if (lastPcState != Ete::pcState) {
+        lastPcState = Ete::pcState;
+        if (s_configActive && (ConfigUI::screen==ConfigUI::Scan || ConfigUI::item()==18)) s_configDirty = true;
+    }
+    static uint8_t previousRecoveryStatus = 0;
+    const uint8_t recoveryStatus = nape_game_source_manual_recovery_status();
+    if (previousRecoveryStatus != recoveryStatus)
+    {
+        previousRecoveryStatus = recoveryStatus;
+        if (s_configActive) s_configDirty = true;
+    }
+
     glass2SaveGuideCache();
     if (!s_configStoreReady || !s_configSavePending) return;
     if (s_configChangedMs != 0 && millis() - s_configChangedMs < 1000) return;
@@ -1776,11 +1820,20 @@ extern "C" void core2_config_service(void)
         char key[4]; snprintf(key, sizeof(key), "k%u", i);
         s_configStore.putUChar(key, nape_game_source_get_key_action(i));
     }
+    for (uint8_t i = 0; i < 2; ++i)
+    {
+        char key[4]; snprintf(key, sizeof(key), "w%u", i);
+        s_configStore.putUChar(key, nape_game_source_get_wheel_action(i));
+    }
     for (uint8_t i = 0; i < 9; ++i)
     {
         char key[4]; snprintf(key, sizeof(key), "t%u", i);
         s_configStore.putInt(key, game_input_get_tuning(i));
     }
+#if defined(NAPETUNE_BOARD_CORES3_LITE)
+    s_configStore.putBool("pcSend", Ete::sendToPc);
+    s_configStore.putBytes("ete1", Ete::mapping, Ete::Size);
+#endif
     s_configStore.putUChar("version", 1);
     s_configStore.putBool("reticle", s_reticleEnabled);
     s_configStore.putBool("hybrid", mecha_game_get_hybrid_render());
@@ -1963,6 +2016,9 @@ extern "C" void core2_platform_init(void)
     // Deselect USB before M5 initializes the shared LCD/SPI bus.
     digitalWrite(NAPETUNE_USB_CS_PIN, HIGH);
     pinMode(NAPETUNE_USB_CS_PIN, OUTPUT);
+#if defined(NAPETUNE_BOARD_CORES3_LITE)
+    const bool baseLedFrameSent = clearBaseLeds();
+#endif
     auto cfg = M5.config();
 #if defined(NAPETUNE_BOARD_CORES3_LITE)
     cfg.external_display_value = 0;
@@ -1988,6 +2044,10 @@ extern "C" void core2_platform_init(void)
     M5.Display.fillScreen(BLACK);
 
     Serial.begin(115200);
+#if defined(NAPETUNE_BOARD_CORES3_LITE)
+    Serial.printf("[BASE LED] GPIO6 OFF frame boot=%d after_M5=%d\n",
+                  (int)baseLedFrameSent, (int)clearBaseLeds());
+#endif
     delay(100);
     loadConfig();
 

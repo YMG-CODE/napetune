@@ -17,15 +17,16 @@ int core2_sd_ready(void);
 void core2_sd_begin(void);
 int core2_config_is_active(void);
 void core2_config_toggle(void);
-void core2_config_touch(int x, int y);
+void core2_config_contact(int down, int x, int y);
 void core2_config_nape_wheel(int steps);
 void core2_config_nape_buttons(uint8_t buttons);
-void core2_config_move(int direction);
+void core2_config_ball(int dy);
 void core2_config_service(void);
 void core2_config_render(void);
 void core2_reticle_toggle(void);
 void core2_draw_battery_indicator(void);
 void core2_glass2_service(void);
+void core2_glass2_free_radar(int active,int right,int forward,int range,int altitude,int alive,int headingDeg,int aspect);
 void core2_glass2_message(const char* english, const char* japanese);
 void core2_glass2_paged_message(const char* english, const char* japanese);
 // Persistent latest-wins information for menu cursor context. Unlike normal
